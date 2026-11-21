@@ -1,6 +1,10 @@
 # Installer build outputs (regenerate with installer\build.ps1)
 publish-installer/
+publish-installer.old-*/
 installer/dist/
+# Run artifacts from the local install-refresh helper (tools/update-installed.ps1)
+installer/*.log
+tools/*.log
 
 # Signing keys and certificates — sensitive, never commit
 installer/signing/private/
@@ -19,3 +23,9 @@ obj/
 publish/
 .vs/
 *.user
+
+# Node tooling (only needed to run `npx wrangler` — reinstall with: npm install wrangler)
+node_modules/
+
+# wrangler local dev state (`wrangler dev`) - stub KV data from test runs
+.wrangler/
