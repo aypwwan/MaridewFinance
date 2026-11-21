@@ -17,9 +17,18 @@
 #
 # Optional Windows code signing: add repo secrets MARIDEW_SIGN_PFX_B64 (base64
 # of a .pfx) and MARIDEW_SIGN_PASSWORD. Without them the installer is built
-# unsigned (same as a local build without a certificate).
+# unsigned (same as a local build without a certificate). Set the repository
+# variable REQUIRE_SIGNED_RELEASE=true to make an unsigned build fail instead.
 #
-# See installer/AUTO-UPDATE.md for the full release process.
+# Release notes are not hardcoded here: they come from the CHANGELOG.md section
+# for the version, and are used both for the GitHub Release body and for the
+# auto-update feed's "What's new" line. A version without a section fails.
+#
+# Two guards run before anything is built: the tag must sit on main's HEAD (so
+# a tag can never point at a partially-staged tree) and every version marker
+# must equal the tag.
+#
+# See RELEASE.md for the full release process.
 
 name: Release
 
@@ -37,13 +46,110 @@ on:
 permissions:
   contents: write
 
+# One release at a time: the publish step replaces assets by name, so two
+# overlapping runs for the same tag would fight over them.
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
 jobs:
+  version-guard:
+    # A tag is only releasable when its commit is main's HEAD and every version
+    # marker agrees with it: tagging a partially-staged tree is how a release
+    # ends up documenting features it does not contain.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve the version being released
+        id: ver
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            VERSION="${{ inputs.version }}"
+          else
+            VERSION="${GITHUB_REF_NAME#v}"
+          fi
+          if ! echo "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::Version '$VERSION' must look like 1.2.3"
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Tag commit must be main HEAD
+        run: |
+          git fetch --no-tags origin main
+          head_sha=$(git rev-parse HEAD)
+          main_sha=$(git rev-parse origin/main)
+          if [ "$head_sha" != "$main_sha" ]; then
+            echo "::error::Release commit $head_sha is not main HEAD ($main_sha). Merge first, then tag the merged commit."
+            exit 1
+          fi
+
+      - name: Every version marker must agree
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+
+          v = os.environ["VERSION"]
+          major, minor, patch = (int(p) for p in v.split("."))
+          code = str(major * 10000 + minor * 100 + patch)
+
+          def read(path):
+              with open(path, encoding="utf-8") as f:
+                  return f.read()
+
+          checks = [
+              ("desktop <Version>", "MaridewFinance.App/MaridewFinance.App.csproj",
+               r"<Version>([^<]+)</Version>", v),
+              ("UpdateService.CurrentVersion", "MaridewFinance.App/UpdateService.cs",
+               r'CurrentVersion = "([^"]+)"', v),
+              ("web-bridge WEB_VERSION", "MaridewFinance.App/wwwroot/web-bridge.js",
+               r"WEB_VERSION = '([^']+)'", v),
+              ("index.html version placeholder", "MaridewFinance.App/wwwroot/index.html",
+               r'id="update-current-version"[^>]*>([^<]+)<', v),
+              ("service worker CACHE", "MaridewFinance.App/wwwroot/sw.js",
+               r"maridew-shell-v([^']+)'", v),
+              ("Android ApplicationDisplayVersion", "MaridewFinance.Android/MaridewFinance.Android.csproj",
+               r"<ApplicationDisplayVersion>([^<]+)</ApplicationDisplayVersion>", v),
+              ("Android ApplicationVersion", "MaridewFinance.Android/MaridewFinance.Android.csproj",
+               r"<ApplicationVersion>([^<]+)</ApplicationVersion>", code),
+          ]
+
+          bad = 0
+          for label, path, pattern, expected in checks:
+              m = re.search(pattern, read(path))
+              found = m.group(1) if m else "<missing>"
+              if found != expected:
+                  bad += 1
+                  print(f"FAIL {label}: found {found!r}, expected {expected!r}")
+              else:
+                  print(f"ok   {label}: {found}")
+
+          if bad:
+              print(f"::error::{bad} version marker(s) do not match {v}. Run installer/bump-version.ps1 -Version {v}.")
+              sys.exit(1)
+          print(f"All {len(checks)} version markers agree on {v} (Android versionCode {code}).")
+          PY
+
   web-checks:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - name: Check out
         uses: actions/checkout@v4
+
+      # Pinned so the suites always run on the Node version they are known to
+      # pass on, instead of whatever the runner image ships that week.
+      - name: Set up Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
 
       # Same gate as the Pages deploy: no release ships a dashboard or sync
       # bridge with a syntax error, and the sync-core merge tests must pass.
@@ -69,7 +175,7 @@ jobs:
         run: dotnet test MaridewFinance.Tests/MaridewFinance.Tests.csproj -c Release
 
   windows-installer:
-    needs: [web-checks]
+    needs: [version-guard, web-checks]
     runs-on: windows-latest
     timeout-minutes: 30
     defaults:
@@ -152,6 +258,16 @@ jobs:
             choco install innosetup -y --no-progress
           }
 
+      - name: Require signing when the repository asks for it
+        env:
+          REQUIRE_SIGNED: ${{ vars.REQUIRE_SIGNED_RELEASE }}
+          HAS_PFX: ${{ secrets.MARIDEW_SIGN_PFX_B64 != '' }}
+        run: |
+          if ($env:REQUIRE_SIGNED -eq 'true' -and $env:HAS_PFX -ne 'true') {
+            Write-Error 'REQUIRE_SIGNED_RELEASE is true but MARIDEW_SIGN_PFX_B64 is not set. Add the signing secrets or unset the variable.'
+            exit 1
+          }
+
       - name: Import signing certificate (optional)
         env:
           MARIDEW_SIGN_PFX_B64: ${{ secrets.MARIDEW_SIGN_PFX_B64 }}
@@ -174,6 +290,17 @@ jobs:
           powershell -NoProfile -ExecutionPolicy Bypass -File 'installer/build.ps1' -Version $version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Verify the installer is signed
+        if: vars.REQUIRE_SIGNED_RELEASE == 'true'
+        run: |
+          $exe = Get-ChildItem 'installer/dist/MaridewFinanceSetup-*.exe' | Select-Object -First 1
+          $sig = Get-AuthenticodeSignature $exe.FullName
+          Write-Host "signature: $($sig.Status) - $($sig.SignerCertificate.Subject)"
+          if ($sig.Status -eq 'NotSigned') {
+            Write-Error 'The installer is unsigned but REQUIRE_SIGNED_RELEASE is true.'
+            exit 1
+          }
+
       - name: Upload installer artifact
         uses: actions/upload-artifact@v4
         with:
@@ -184,7 +311,7 @@ jobs:
           if-no-files-found: error
 
   android-apk:
-    needs: [web-checks]
+    needs: [version-guard, web-checks]
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
@@ -240,8 +367,12 @@ jobs:
           MARIDEW_ANDROID_KEYPASS: ${{ secrets.MARIDEW_ANDROID_KEYPASS }}
           MARIDEW_ANDROID_STOREPASS: ${{ secrets.MARIDEW_ANDROID_STOREPASS }}
         run: |
+          # ApplicationDisplayVersion is the property that feeds Android's
+          # versionName; ApplicationVersionName does not exist and the SDK
+          # ignores it silently. version-guard already checked the csproj, and
+          # this keeps the override honest if the project drifts.
           dotnet publish MaridewFinance.Android/MaridewFinance.Android.csproj -c Release \
-            -p:ApplicationVersionName='${{ steps.ver.outputs.version }}' \
+            -p:ApplicationDisplayVersion='${{ steps.ver.outputs.version }}' \
             -p:ApplicationVersion='${{ steps.ver.outputs.code }}' \
             -o android-dist
           mv android-dist/com.maridew.finance-Signed.apk \
@@ -296,6 +427,18 @@ jobs:
           name: android-apk
           path: apk
 
+      - name: Read release notes from the changelog
+        run: |
+          $version = '${{ steps.ver.outputs.version }}'
+          $notes = powershell -NoProfile -ExecutionPolicy Bypass -File 'installer/get-release-notes.ps1' -Version $version -Markdown
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "CHANGELOG.md has no '$version' section. Add one (user-facing bullets) so the release page and the app's update dialog carry real notes."
+            exit 1
+          }
+          $notes | Set-Content -Path 'release-notes.md' -Encoding utf8
+          "notes-file=release-notes.md" >> $env:GITHUB_OUTPUT
+        id: notes
+
       - name: Publish release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -305,7 +448,7 @@ jobs:
             -Repo '${{ github.repository }}' -Version $version `
             -SetupExe "dist/MaridewFinanceSetup-$version.exe" `
             -ApkPath "apk/MaridewFinance-$version.apk" `
-            -Notes "Release $version."
+            -NotesFile '${{ steps.notes.outputs.notes-file }}'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Summary
@@ -318,3 +461,103 @@ jobs:
           "Installer: https://github.com/$repo/releases/download/v$version/MaridewFinanceSetup-$version.exe" >> $env:GITHUB_STEP_SUMMARY
           "Android: https://github.com/$repo/releases/download/v$version/MaridewFinance-$version.apk" >> $env:GITHUB_STEP_SUMMARY
           "Installed copies see the update on their next check." >> $env:GITHUB_STEP_SUMMARY
+
+  verify-release:
+    # A successful upload is not a working release. This job re-reads what
+    # users actually get: the live feed, the installer it points at (re-hashed)
+    # and the APK asset. Web/worker checks are advisory because those deploy on
+    # their own schedules.
+    needs: [publish-release]
+    runs-on: windows-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Derive version from tag (or dispatch input)
+        id: ver
+        run: |
+          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
+            $tag = 'v' + '${{ inputs.version }}'
+          } else {
+            $tag = $env:GITHUB_REF_NAME
+          }
+          "version=$($tag.Substring(1))" >> $env:GITHUB_OUTPUT
+
+      - name: Feed, installer and APK are correct from the public URLs
+        run: |
+          $version = '${{ steps.ver.outputs.version }}'
+          $repo = '${{ github.repository }}'
+          $feedUrl = "https://github.com/$repo/releases/latest/download/latest.json"
+
+          $feed = Invoke-RestMethod -Uri $feedUrl -Headers @{ 'Cache-Control' = 'no-cache' }
+          if ($feed.version -ne $version) {
+            Write-Error "The live feed reports version $($feed.version), expected $version"
+            exit 1
+          }
+          if (-not $feed.sha256 -or $feed.sha256.Length -ne 64) {
+            Write-Error 'The live feed has no usable sha256 - clients would refuse the update.'
+            exit 1
+          }
+          if ($feed.notes -like "Release $version*") {
+            Write-Warning 'Feed notes look like the old placeholder; check CHANGELOG.md.'
+          }
+
+          $tmp = Join-Path $env:RUNNER_TEMP 'installer.exe'
+          Invoke-WebRequest -Uri $feed.url -UseBasicParsing -OutFile $tmp
+          $hash = (Get-FileHash $tmp -Algorithm SHA256).Hash.ToLower()
+          if ($hash -ne $feed.sha256.ToLower()) {
+            Write-Error "Downloaded installer hashes to $hash but the feed says $($feed.sha256)"
+            exit 1
+          }
+
+          $apkUrl = "https://github.com/$repo/releases/download/v$version/MaridewFinance-$version.apk"
+          $apk = Invoke-WebRequest -Uri $apkUrl -Method Head -UseBasicParsing
+          if ($apk.StatusCode -ne 200) {
+            Write-Error "APK asset is not downloadable (HTTP $($apk.StatusCode))"
+            exit 1
+          }
+
+          "### Release $version verified" >> $env:GITHUB_STEP_SUMMARY
+          "" >> $env:GITHUB_STEP_SUMMARY
+          "- feed: $feedUrl (version $($feed.version))" >> $env:GITHUB_STEP_SUMMARY
+          "- installer: sha256 matches the feed ($hash)" >> $env:GITHUB_STEP_SUMMARY
+          "- apk: $apkUrl" >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Web edition and sync worker (advisory)
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $version = '${{ steps.ver.outputs.version }}'
+          $repo = '${{ github.repository }}'
+
+          # Pages deploys from its own workflow; wait for it instead of failing
+          # the release over a propagation delay.
+          $pages = gh api "repos/$repo/pages" --jq '.html_url' 2>$null
+          if ($pages) {
+            $hit = $false
+            for ($i = 1; $i -le 10; $i++) {
+              try {
+                $bridge = Invoke-WebRequest -Uri ($pages.TrimEnd('/') + '/web-bridge.js') -UseBasicParsing
+                if ($bridge.Content -match "WEB_VERSION = '$version'") { $hit = $true; break }
+              } catch { }
+              Start-Sleep -Seconds 15
+            }
+            if ($hit) {
+              "- web edition: serving $version" >> $env:GITHUB_STEP_SUMMARY
+            } else {
+              Write-Warning "The web edition at $pages is not serving WEB_VERSION $version yet."
+              "- web edition: NOT yet serving $version (see job warning)" >> $env:GITHUB_STEP_SUMMARY
+            }
+          } else {
+            Write-Warning 'Could not read the Pages URL; skipping the web edition check.'
+          }
+
+          try {
+            $health = Invoke-RestMethod -Uri 'https://maridew-sync.maridew.workers.dev/health' -TimeoutSec 20
+            "- sync worker: up, protocol v$($health.v)" >> $env:GITHUB_STEP_SUMMARY
+          } catch {
+            Write-Warning "The sync worker /health check failed: $($_.Exception.Message)"
+          }

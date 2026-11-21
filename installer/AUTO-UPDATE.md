@@ -51,15 +51,20 @@ every install checks your repository automatically - no per-machine setup.
 ## Publishing an update (every release)
 
 ```powershell
-# Build 1.0.1 (bump <Version> in MaridewFinance.App.csproj first,
-# and UpdateService.CurrentVersion must match it):
-powershell -File installer\build.ps1 -Version 1.0.1
+# Build 1.0.1 (bump every marker first - one command, see RELEASE.md):
+powershell -File installer\bump-version.ps1 -Version 1.0.1
+powershell -File installer\build.ps1            # version comes from the csproj
 
-# Publish it:
+# Publish it. The release body and the feed's "What's new" line both come
+# from the CHANGELOG.md section for this version:
+powershell -File installer\get-release-notes.ps1 -Version 1.0.1 -Markdown > notes.md
 $env:GITHUB_TOKEN = "<your token>"
 powershell -File installer\publish-update.ps1 -Repo "your-name/MaridewFinance" `
-    -Version 1.0.1 -Notes "Transfer fees, faster reports."
+    -Version 1.0.1 -NotesFile notes.md
 ```
+
+`-Notes "some text"` still works for a one-off, but the release workflow always
+uses the changelog, and it fails when the version has no section there.
 
 The script creates the `v1.0.1` release (idempotent - re-running replaces the
 assets), uploads the signed installer, and generates `latest.json` with the
@@ -97,3 +102,13 @@ Delete that file to fall back to the baked-in constant.
 
 Notes must not contain double quotes (the app's dependency-free JSON reader
 stops at the first one) - `publish-update.ps1` sanitizes this automatically.
+
+## Pinning the publisher
+
+The SHA-256 in the feed protects against corruption, not against a compromised
+feed: the hash and the download come from the same server. After configuring a
+code-signing certificate (see RELEASE.md), set
+`UpdateService.InstallerSignerThumbprint` to that certificate's thumbprint and
+rebuild. The app then refuses any installer whose Authenticode signature is
+missing or signed by a different certificate. While the thumbprint is empty,
+unsigned releases behave exactly as before.

@@ -56,6 +56,22 @@ namespace MaridewFinance.App
         // full one-time setup and the publish-update.ps1 release flow.
         private static readonly string GitHubRepo = "aypwwan/MaridewFinance";
 
+        /// <summary>
+        /// Thumbprint (SHA-1 hex, case/spacing-insensitive) of the certificate
+        /// that must have signed the installer before it may run. Leave empty
+        /// while releases are unsigned: the SHA-256 from the feed is then the
+        /// only gate.
+        ///
+        /// Why this exists: the checksum and the feed come from the same
+        /// server, so a compromised feed/release can serve a payload whose
+        /// hash matches its own manifest. Pinning the publisher removes that
+        /// single point of trust - set this to the certificate thumbprint
+        /// (certmgr -> Details -> Thumbprint) once a code-signing certificate
+        /// is configured, and unsigned or differently-signed installers are
+        /// refused. See installer\AUTO-UPDATE.md.
+        /// </summary>
+        private static readonly string InstallerSignerThumbprint = "";
+
         /// <summary>Placeholder used until GitHubRepo is filled in above; installs without a configured feed report "no feed" and skip the network.</summary>
         private const string UnconfiguredFeedUrl = "https://github.com/YOUR-USERNAME/MaridewFinance/releases/latest/download/latest.json";
 
@@ -194,6 +210,8 @@ namespace MaridewFinance.App
                 if (expected == "" || !File.Exists(installer)) return;
                 var actual = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(installer)));
                 if (!string.Equals(actual.Trim(), expected.Trim(), StringComparison.OrdinalIgnoreCase)) return;
+                // Re-check the publisher too: the file sat on disk since the download.
+                if (!InstallerTrusted(installer)) return;
 
                 var bat = WriteUpdateBat(installer);
                 System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
@@ -501,6 +519,11 @@ namespace MaridewFinance.App
                 SetError("Downloaded file failed the checksum check. Please try again.");
                 return;
             }
+            if (!InstallerTrusted(_installerPath))
+            {
+                SetError("The downloaded installer is not signed by the expected publisher — refusing to install it. Please download the installer manually.");
+                return;
+            }
             _state = "ready";
             _message = _autoDownload
                 ? "Version " + _latestVersion + " is verified and will install next time you close the app."
@@ -605,6 +628,50 @@ namespace MaridewFinance.App
                 + "    [System.IO.File]::WriteAllText('" + hashFile + "', 'ERROR')\r\n"
                 + "    exit 1\r\n"
                 + "}\r\n";
+        }
+
+        /// <summary>
+        /// True when the installer may run: always true unless
+        /// InstallerSignerThumbprint is configured, in which case the file's
+        /// Authenticode signature must be valid and belong to that certificate.
+        /// </summary>
+        private static bool InstallerTrusted(string path)
+        {
+            var want = InstallerSignerThumbprint.Replace(" ", "").ToUpperInvariant();
+            if (want == "") return true;   // unsigned releases: checksum is the gate
+            var got = AuthenticodeThumbprint(path);
+            return got != "" && string.Equals(got, want, StringComparison.Ordinal);
+        }
+
+        /// <summary>
+        /// Authenticode signer thumbprint of a file, or "" when it is unsigned,
+        /// the signature is invalid/untrusted, or PowerShell is unavailable.
+        /// Runs synchronously and only when a thumbprint is pinned.
+        /// </summary>
+        private static string AuthenticodeThumbprint(string path)
+        {
+            try
+            {
+                var quoted = path.Replace("'", "''");
+                var psi = new System.Diagnostics.ProcessStartInfo(
+                    "powershell.exe",
+                    "-NoProfile -NonInteractive -Command \"$s = Get-AuthenticodeSignature -FilePath '" + quoted +
+                    "'; if ($s.Status -eq 'Valid') { $s.SignerCertificate.Thumbprint }\"")
+                {
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    CreateNoWindow = true
+                };
+                using var p = System.Diagnostics.Process.Start(psi);
+                if (p == null) return "";
+                var output = p.StandardOutput.ReadToEnd().Trim();
+                p.WaitForExit(10000);
+                return output.Replace(" ", "").ToUpperInvariant();
+            }
+            catch
+            {
+                return "";
+            }
         }
 
         /// <summary>Reads a string field out of a tiny JSON document (no dependency).</summary>

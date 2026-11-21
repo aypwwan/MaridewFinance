@@ -27,6 +27,7 @@ param(
     [string]$SetupExe = "",                              # defaults to dist\MaridewFinanceSetup-<Version>.exe
     [string]$ApkPath = "",                               # optional Android APK to attach to the same release
     [string]$Notes = "",
+    [string]$NotesFile = "",                            # markdown file (the CHANGELOG section) for the release body
     [string]$Token = $env:GITHUB_TOKEN,
     [switch]$DryRun
 )
@@ -50,6 +51,41 @@ $size = (Get-Item $SetupExe).Length
 # first raw quote and does not decode backslash escapes, so the document is
 # built directly as clean ASCII: quotes and line breaks in notes are removed
 # rather than escaped.
+
+# Release body: the changelog section when a notes file is supplied, otherwise
+# the -Notes string. The feed gets a one-line summary of the same text, since
+# the update dialog shows "What's new" in a single line.
+$releaseBody = $Notes.Trim()
+if ($NotesFile -ne "") {
+    if (-not (Test-Path $NotesFile)) { throw "NotesFile not found: $NotesFile" }
+    $releaseBody = (Get-Content -Path $NotesFile -Raw).Trim()
+    # Bullets wrap across source lines; join each continuation to its bullet
+    # so the one-line feed summary is not full of fragments.
+    $bullets = @()
+    $current = ""
+    foreach ($line in ($releaseBody -split "`r?`n")) {
+        if ($line -match '^\s*[-*]\s+(.+)$') {
+            if ($current -ne "") { $bullets += $current }
+            $current = $Matches[1].Trim()
+        } elseif ($line -match '^\s*#{1,6}\s') {
+            if ($current -ne "") { $bullets += $current; $current = "" }
+        } elseif ($line.Trim() -ne "" -and $current -ne "") {
+            $current = $current + " " + $line.Trim()
+        }
+    }
+    if ($current -ne "") { $bullets += $current }
+    $bullets = @($bullets | ForEach-Object {
+        $t = $_ -replace '\[([^\]]+)\]\([^)]*\)', '$1' -replace '[*_`]', ''
+        ($t -replace '\s+', ' ').Trim()
+    } | Where-Object { $_ -ne "" })
+    if ($bullets.Count -gt 0) { $Notes = $bullets -join ' | ' } else { $Notes = $releaseBody -replace '\s+', ' ' }
+    if ($Notes.Length -gt 600) {
+        # Cut on a bullet boundary so the one-line summary never ends mid-word.
+        $cut = $Notes.LastIndexOf(' | ')
+        if ($cut -gt 200) { $Notes = $Notes.Substring(0, $cut) } else { $Notes = $Notes.Substring(0, 600) }
+    }
+}
+if ($releaseBody -eq "") { $releaseBody = "Maridew Finance $Version." }
 $Notes = (($Notes -replace '"', "'") -replace '[\r\n\t\\]', ' ').Trim()
 $feedUrl = "https://github.com/$Repo/releases/download/v$Version/$(Split-Path -Leaf $SetupExe)"
 $json = '{"version": "' + $Version.Trim() + '", "url": "' + $feedUrl + '", "sha256": "' + $sha256 + '", "notes": "' + $Notes + '"}'
@@ -86,7 +122,7 @@ try {
     $body = @{
         tag_name   = $tag
         name       = "Maridew Finance $Version"
-        body       = $Notes
+        body       = $releaseBody
         draft      = $false
         prerelease = $false
     } | ConvertTo-Json

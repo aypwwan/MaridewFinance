@@ -22,7 +22,7 @@
 # ============================================================================
 
 param(
-    [string]$Version = "1.0.0",
+    [string]$Version = "",          # defaults to <Version> in MaridewFinance.App.csproj
     [string]$Configuration = "Release"
 )
 
@@ -32,6 +32,22 @@ $repoRoot    = Split-Path -Parent $PSScriptRoot            # MaridewFinance\
 $appDir      = Join-Path $repoRoot 'MaridewFinance.App'
 $publishDir  = Join-Path $repoRoot 'publish-installer'
 $distDir     = Join-Path $PSScriptRoot 'dist'
+
+# --- Resolve the version from the project ------------------------------------
+# Defaulting to a hard-coded 1.0.0 built an installer named 1.0.0 around a
+# 1.0.12 app; the project file is the single source of truth instead.
+$csprojVersion = (Select-String -Path (Join-Path $appDir 'MaridewFinance.App.csproj') `
+    -Pattern '<Version>([^<]+)</Version>').Matches[0].Groups[1].Value.Trim()
+if (-not $csprojVersion) {
+    throw "Could not read <Version> from MaridewFinance.App.csproj."
+}
+if ($Version -eq "") {
+    $Version = $csprojVersion
+    Write-Host "Using version $Version from MaridewFinance.App.csproj" -ForegroundColor DarkGray
+} elseif ($Version -ne $csprojVersion) {
+    throw "Requested version $Version does not match <Version>$csprojVersion</Version> in MaridewFinance.App.csproj. " +
+          "Run installer\bump-version.ps1 -Version $Version first, or omit -Version."
+}
 
 # --- Locate Inno Setup 6 ------------------------------------------------
 $iscc = @(

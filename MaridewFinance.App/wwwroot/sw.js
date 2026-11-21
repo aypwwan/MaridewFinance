@@ -5,13 +5,13 @@
  * Strategy:
  *   vendor/* (tailwind, chart.js, lucide, fonts) - cache-first: they only
  *     change when a release changes them, and the cache version below is
- *     bumped at the same time.
+ *     bumped with every release by installer/bump-version.ps1.
  *   app shell (index.html, *.js, manifest) - network-first with cached
  *     fallback, so updates arrive as soon as the site does but the app
  *     still opens with no network.
  *   Never touches the sync worker (maridew-sync.*), POSTs, or other origins.
  */
-const CACHE = 'maridew-shell-v1';
+const CACHE = 'maridew-shell-v1.0.12';
 const SHELL = [
     './', './index.html', './sync-core.js', './web-bridge.js',
     './manifest.json', './icons/icon-192.png', './icons/icon-512.png'

@@ -98,6 +98,8 @@ MaridewFinance/
 ├── .gitignore
 ├── installer/                       # Windows installer (Inno Setup)
 │   ├── build.ps1                    # One-command publish + build + sign
+│   ├── bump-version.ps1             # Update/verify every version marker
+│   ├── get-release-notes.ps1        # CHANGELOG section -> release notes
 │   ├── setup.iss                    # Inno Setup script (shortcuts, uninstall)
 │   ├── MicrosoftEdgeWebview2Setup.exe  # WebView2 runtime bootstrapper (bundled)
 │   ├── signing/                     # Code-signing tooling
@@ -223,8 +225,13 @@ different feed (e.g. your own domain) without rebuilding, drop a file named
 
 Notes:
 - The installed version comes from the `<Version>` in the csproj — keep
-  `UpdateService.CurrentVersion` in sync with it (both are `1.0.12` today);
-  see [RELEASE.md](RELEASE.md) for the full list of version markers.
+  `UpdateService.CurrentVersion` in sync with it. All markers and the
+  `installer\bump-version.ps1` helper that updates them are listed in
+  [RELEASE.md](RELEASE.md).
+- The feed's SHA-256 is the only gate today, and it comes from the same
+  server as the download. `UpdateService.InstallerSignerThumbprint` pins a
+  code-signing certificate so a compromised feed cannot serve its own
+  payload; it is empty until a certificate is configured.
 - Only newer dotted versions install; equal or older feeds are ignored.
 - The feed is fetched and the installer downloaded by PowerShell
   (`Invoke-WebRequest`), which ships with every supported Windows version.
@@ -238,7 +245,8 @@ Notes:
 - **M-Pesa:** the sidebar's *M-Pesa* tab sends STK Push payment requests through the sync worker, which talks to Safaricom's
   Daraja API with server-side credentials (never exposed to any client). Confirmed payments are recorded as ledger
   transactions automatically, with the M-Pesa receipt number captured. Requires cloud sync (a bearer session) and the
-  Daraja secrets on the worker — see [sync-worker/README.md](sync-worker/README.md).
+  Daraja secrets on the worker — see [sync-worker/README.md](sync-worker/README.md) for configuration and
+  [sync-worker/MPESA-RUNBOOK.md](sync-worker/MPESA-RUNBOOK.md) for verifying a payment end to end.
 - **Display name:** set a friendly name in **Settings & Backups → Account**.
   It replaces "Account Holder" in the sidebar and travels with your data
   across the desktop, web and Android editions.
@@ -291,8 +299,14 @@ Notes:
   (fingerprints, merges, tombstones, blob codec, KDF): `dotnet test`.
 - CI runs all four on every web deploy and before every release build, plus
   `tests/worker-tests.js` again on every sync-worker deploy.
-- Tagging, version markers, the versionCode formula, signing overrides, and
-  the update feed are documented in [RELEASE.md](RELEASE.md).
+- `installer\bump-version.ps1` sets or verifies every version marker;
+  `-Preflight` also builds and runs the test suites (the web/worker ones need
+  Node, which CI always has).
+- Release notes come from [CHANGELOG.md](CHANGELOG.md): the release workflow
+  copies the matching section into the GitHub Release and the update feed.
+- Tagging, version markers, the versionCode formula, signing overrides, the
+  release-verification job, rollback, and the update feed are documented in
+  [RELEASE.md](RELEASE.md).
 
 ### Web edition as an app (PWA)
 

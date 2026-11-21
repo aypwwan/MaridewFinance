@@ -26,6 +26,12 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      # Pinned so the suites run on the Node version they are known to pass on.
+      - name: Set up Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
       # A single JS syntax error takes down the whole dashboard (or, worse,
       # silently disables the Android background sync bridge), so parse-check
       # every shipped script and run the sync-core unit tests before deploy.
