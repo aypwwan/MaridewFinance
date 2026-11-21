@@ -33,6 +33,7 @@ jobs:
         run: |
           node tests/parse-check.js
           node tests/run-tests.js
+          node tests/worker-tests.js
 
   deploy:
     runs-on: ubuntu-latest

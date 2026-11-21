@@ -40,8 +40,10 @@ jobs:
       - name: Check out
         uses: actions/checkout@v4
 
-      - name: Parse-check the worker
-        run: node tests/parse-check.js
+      - name: Parse-check and unit-test the worker
+        run: |
+          node tests/parse-check.js
+          node tests/worker-tests.js
 
       - name: Check deploy secrets are configured
         id: secrets
