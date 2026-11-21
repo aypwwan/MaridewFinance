@@ -27,10 +27,12 @@ with storage in the WebView's IndexedDB on the device. Every release is signed
 with the same stable key, so updates install in place without losing data.
 
 **Background sync:** a quiet foreground service keeps the app synced even when
-it is closed — in both directions: entries added on another device arrive
-automatically (about every 5 minutes) and raise a "New entries" notification,
-while anything added on the phone while it was closed is pushed to the cloud on
-the same timer. Idle ticks don't touch the cloud (the push is skipped unless
+it is closed — in both directions. While the service is alive it waits on the
+sync server's change-notification endpoint, so entries added on another device
+appear within seconds (and raise a "New entries" notification) and anything
+added on the phone is uploaded just as quickly; when Android's Doze freezes
+the process, the 5-minute alarm tick takes over as the backstop. Idle ticks
+don't touch the cloud (the push is skipped unless
 local data actually differs from the server's copy), so other devices aren't
 spammed with updates. Successful uploads just refresh the "last synced" time in
 the persistent notification; it restarts after reboot. You can stop the service
@@ -221,7 +223,8 @@ different feed (e.g. your own domain) without rebuilding, drop a file named
 
 Notes:
 - The installed version comes from the `<Version>` in the csproj — keep
-  `UpdateService.CurrentVersion` in sync with it (both are `1.0.0` today).
+  `UpdateService.CurrentVersion` in sync with it (both are `1.0.12` today);
+  see [RELEASE.md](RELEASE.md) for the full list of version markers.
 - Only newer dotted versions install; equal or older feeds are ignored.
 - The feed is fetched and the installer downloaded by PowerShell
   (`Invoke-WebRequest`), which ships with every supported Windows version.
@@ -230,16 +233,31 @@ Notes:
 
 ## Notes
 
-- The dashboard's charts (Chart.js), icons (Lucide), styling (Tailwind), and
-  the "Plus Jakarta Sans" font are bundled locally under
+- The dashboard's charts (Chart.js), icons (Lucide), styling (Tailwind), and the "Plus Jakarta Sans" font are bundled locally under
   `wwwroot/vendor/`, so the app renders fully offline — no internet needed.
+- **M-Pesa:** the sidebar's *M-Pesa* tab sends STK Push payment requests through the sync worker, which talks to Safaricom's
+  Daraja API with server-side credentials (never exposed to any client). Confirmed payments are recorded as ledger
+  transactions automatically, with the M-Pesa receipt number captured. Requires cloud sync (a bearer session) and the
+  Daraja secrets on the worker — see [sync-worker/README.md](sync-worker/README.md).
+- **Display name:** set a friendly name in **Settings & Backups → Account**.
+  It replaces "Account Holder" in the sidebar and travels with your data
+  across the desktop, web and Android editions.
+- **Forgot password:** the sign-in screen can reset a local account's password
+  with just the username; for cloud-synced accounts it points you at the web
+  edition (the cloud password is what encrypts your synced data).
 - **Accounts:** the app opens with a sign-in / create-account window. Accounts
   are stored locally in the same SQLite database — passwords are hashed with
   PBKDF2 (SHA-256, 100k iterations, per-user salt), never stored in plain
   text. Every person's transactions, budgets, loans and savings goals are
   private to their account on this machine. Sign out from **Settings &
   Backups → Account**, or just close the window, to return to the login
-  screen. No data leaves the machine and there is no server.
+  screen. Data stays on this machine unless you enable cloud sync, which
+  encrypts it before upload.
+- **Cross-device sync is near-instant.** The desktop app, the web edition and
+  the Android service each park on the sync worker's change-notification
+  endpoint (`/data/wait`), so a save on one device reaches the others in
+  seconds instead of waiting out a polling interval. A 5-minute tick remains
+  as the backstop when Android's Doze freezes the background service.
 - All data (transactions, budgets, loans, savings goals) is stored in a local
   SQLite database at `%LOCALAPPDATA%\MaridewFinance\maridew.db` and survives
   app restarts. Copying that file is a full backup (note: a database file
@@ -265,9 +283,14 @@ Notes:
 - `tests/parse-check.js` — syntax-validates every shipped script (standalone
   JS **and** inline `<script>` blocks), so a typo can never take the whole
   dashboard - or the Android background-sync bridge - offline again.
+- `tests/worker-tests.js` — drives the sync worker's own `fetch()` in Node
+  (in-memory KV): auth, push, and the change-notification endpoints
+  (`/data/meta`, `/data/wait`) that make cross-device sync arrive in seconds.
+  Run with `node tests/worker-tests.js`.
 - `MaridewFinance.Tests/` — xUnit tests for the desktop sync logic
   (fingerprints, merges, tombstones, blob codec, KDF): `dotnet test`.
-- CI runs all three on every web deploy and before every release build.
+- CI runs all four on every web deploy and before every release build, plus
+  `tests/worker-tests.js` again on every sync-worker deploy.
 - Tagging, version markers, the versionCode formula, signing overrides, and
   the update feed are documented in [RELEASE.md](RELEASE.md).
 

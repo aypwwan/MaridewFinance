@@ -13,7 +13,7 @@ The release workflow refuses to run when any of these disagree with the tag:
 | `MaridewFinance.App/MaridewFinance.App.csproj` | `<Version>1.2.3</Version>` |
 | `MaridewFinance.App/UpdateService.cs` | `public const string CurrentVersion = "1.2.3";` |
 | `MaridewFinance.App/wwwroot/web-bridge.js` | `var WEB_VERSION = '1.2.3';` |
-| `MaridewFinance.Android/MaridewFinance.Android.csproj` | `<ApplicationVersionName>1.2.3</ApplicationVersionName>` |
+| `MaridewFinance.Android/MaridewFinance.Android.csproj` | `<ApplicationDisplayVersion>1.2.3</ApplicationDisplayVersion>` |
 
 The Android `versionCode` is **derived from the tag**, never hand-edited:
 `major*10000 + minor*100 + patch` (so `1.2.3` → `10203`). It must move
