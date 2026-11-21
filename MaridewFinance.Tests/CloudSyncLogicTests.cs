@@ -187,6 +187,34 @@ namespace MaridewFinance.Tests
             Assert.NotEqual(Convert.ToHexString(enc).ToLowerInvariant(), auth);
         }
 
+        // ---------------------------------------------------- pull-on-save
+
+        [Theory]
+        [InlineData("2026-10-09T10:00:01.000Z", "2026-10-09T10:00:00.000Z", true)]   // a reply crossed our push
+        [InlineData("2026-10-09T10:00:00.000Z", "2026-10-09T10:00:00.000Z", false)]  // our own write coming back
+        [InlineData("2026-10-09T09:59:59.000Z", "2026-10-09T10:00:00.000Z", false)]  // stale edge read
+        [InlineData("", "2026-10-09T10:00:00.000Z", false)]                          // no stamp at all
+        [InlineData(null, "2026-10-09T10:00:00.000Z", false)]                         // meta without updatedAt
+        [InlineData("2026-10-09T10:00:00.100Z", "", true)]                            // no baseline of our own yet
+        public void StampIsNewer_OnlyStrictlyNewerStampsCountAsReplies(string? candidate, string? own, bool expected)
+        {
+            Assert.Equal(expected, CloudSyncService.StampIsNewer(candidate, own));
+        }
+
+        [Theory]
+        // wake stamp        meta stamp        ours              → sync?
+        [InlineData(null,                null,                "2026-10-09T10:00:00.000Z", true)]   // no evidence: never skip on a guess
+        [InlineData(null,                "2026-10-09T10:00:00.000Z", "2026-10-09T10:00:00.000Z", false)]  // meta confirms it was our own push
+        [InlineData(null,                "2026-10-09T10:00:05.000Z", "2026-10-09T10:00:00.000Z", true)]   // meta sees a foreign reply
+        [InlineData("2026-10-09T10:00:00.000Z", null,                "2026-10-09T10:00:00.000Z", false)]  // our own upload echoed back
+        [InlineData("2026-10-09T09:59:59.000Z", null,                "2026-10-09T10:00:00.000Z", false)]  // stale edge read
+        [InlineData("2026-10-09T10:00:00.000Z", "2026-10-09T10:00:09.000Z", "2026-10-09T10:00:00.000Z", false)]  // wake stamp is authoritative; meta is only its fallback
+        [InlineData("2026-10-09T10:00:07.000Z", null,                "2026-10-09T10:00:00.000Z", true)]   // phone's reply: sync
+        public void WakeRequiresSync_SkipsOnlyOurOwnEcho(string? wakeStamp, string? metaStamp, string? own, bool expected)
+        {
+            Assert.Equal(expected, CloudSyncService.WakeRequiresSync(wakeStamp, metaStamp, own));
+        }
+
         private static JsonNode Row(long id, string value) =>
             new JsonObject { ["id"] = id, ["value"] = value };
     }

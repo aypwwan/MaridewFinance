@@ -159,6 +159,24 @@ namespace MaridewFinance.App
         }
 
         /// <summary>
+        /// Cloud-sync bearer token for the signed-in desktop user ('' when
+        /// cloud sync is off). Exposed so dashboard features that call the
+        /// sync server directly (e.g. the M-Pesa proxy) reuse the session;
+        /// CloudSyncService only returns it when the link matches this user.
+        /// </summary>
+        public string GetCloudToken()
+        {
+            try
+            {
+                return App.CloudSync?.GetSyncToken() ?? "";
+            }
+            catch
+            {
+                return "";
+            }
+        }
+
+        /// <summary>
         /// Changes the signed-in user's password after verifying the current
         /// one. Returns JSON: { ok, error? }.
         /// </summary>
@@ -517,11 +535,17 @@ namespace MaridewFinance.App
                     cmd.ExecuteNonQuery();
                 }
 
+                // Rows the CURRENT database holds — diffed against the backup
+                // below so rows the restore removes become sync tombstones
+                // (otherwise the next cloud pull resurrects them).
+                var priorIds = CaptureIds(_dbPath, _currentUserId);
+
                 // Release pooled connections so the file can be replaced.
                 SqliteConnection.ClearAllPools();
                 File.Copy(source, _dbPath, overwrite: true);
                 EnsureCurrentSchema();
                 App.ReapplyLockSettings();
+                TombstoneRowsRemovedByReplace(priorIds, _currentUserId);
 
                 return JsonSerializer.Serialize(new { ok = true, safety = Path.GetFileName(safety) });
             }
@@ -627,6 +651,79 @@ namespace MaridewFinance.App
             return ImportDatabaseFrom(source);
         }
 
+        /// <summary>
+        /// Per-table row ids for one user in the given database file.
+        /// A missing table or column (legacy file) yields an empty set instead
+        /// of failing — the caller only needs a set to diff against.
+        /// </summary>
+        private static Dictionary<string, HashSet<long>> CaptureIds(string path, int userId)
+        {
+            var result = new Dictionary<string, HashSet<long>>();
+            if (userId == 0) return result;
+            try
+            {
+                var cs = new SqliteConnectionStringBuilder { DataSource = path }.ToString();
+                using var db = new SqliteConnection(cs);
+                db.Open();
+                foreach (var table in Tables.Keys)
+                {
+                    var ids = new HashSet<long>();
+                    try
+                    {
+                        using var cmd = db.CreateCommand();
+                        cmd.CommandText = $"SELECT id FROM {table} WHERE user_id = $uid";
+                        cmd.Parameters.AddWithValue("$uid", userId);
+                        using var reader = cmd.ExecuteReader();
+                        while (reader.Read()) ids.Add(reader.GetInt64(0));
+                    }
+                    catch { /* table/column absent in this file */ }
+                    result[table] = ids;
+                }
+            }
+            catch { /* unreadable file: nothing to diff */ }
+            return result;
+        }
+
+        /// <summary>
+        /// After an import/restore replaced the database file, tombstone every
+        /// row the previous database had that the replacement no longer
+        /// contains, then schedule a push. Cloud sync is a UNION merge, so
+        /// without this the next pull resurrected everything the cloud still
+        /// held — "replaces your current data" silently became "merges with
+        /// your old cloud copy" (old P0). Tombstones live in cloudsync.json
+        /// (not the .db), so swapping the file cannot erase them. Pass
+        /// <paramref name="afterUserId"/> 0 when the import forces a re-login:
+        /// none of the old rows belong to the new session, so all are removed.
+        /// </summary>
+        private void TombstoneRowsRemovedByReplace(
+            Dictionary<string, HashSet<long>> before, int afterUserId)
+        {
+            if (before.Count == 0) return;
+            var after = CaptureIds(_dbPath, afterUserId);
+            var sync = App.CloudSync;
+            if (sync != null)
+            {
+                foreach (var (table, priorIds) in before)
+                {
+                    if (priorIds.Count == 0) continue;
+                    var keep = after.TryGetValue(table, out var now) ? now : new HashSet<long>();
+                    var removed = priorIds.Where(id => !keep.Contains(id)).ToList();
+                    if (removed.Count > 0) sync.RecordDeletions(table, removed);
+                }
+            }
+            if (afterUserId > 0)
+            {
+                // Re-prime the deletion baseline from the REPLACEMENT rows, so
+                // the first page-driven save after the replace diffs against
+                // what is actually on screen — not against the old database.
+                lock (_lastSeenGate)
+                {
+                    foreach (var (table, ids) in after) _lastSeenIds[table] = ids;
+                }
+            }
+            sync?.SchedulePush();   // ship the deletions now; don't wait for a local edit
+        }
+
         /// <summary>Validates a database file and installs it as the live database.</summary>
         public string ImportDatabaseFrom(string filePath)
         {
@@ -661,6 +758,10 @@ namespace MaridewFinance.App
                     cmd.ExecuteNonQuery();
                 }
 
+                // Rows the CURRENT database holds — diffed against the imported
+                // file below so the swap's removals become sync tombstones.
+                var priorIds = CaptureIds(_dbPath, _currentUserId);
+
                 SqliteConnection.ClearAllPools();
                 File.Copy(source, _dbPath, overwrite: true);
                 EnsureCurrentSchema();
@@ -672,6 +773,7 @@ namespace MaridewFinance.App
                     || !auth.TryGetUserIdByName(previousUsername, out var newId))
                 {
                     _currentUserId = 0;
+                    TombstoneRowsRemovedByReplace(priorIds, 0);
                     return JsonSerializer.Serialize(new { ok = true, reauth = true, safety = Path.GetFileName(safety) });
                 }
 
@@ -679,6 +781,7 @@ namespace MaridewFinance.App
                 // now scoped to its (possibly different) user id.
                 _currentUserId = newId;
                 App.ReapplyLockSettings();
+                TombstoneRowsRemovedByReplace(priorIds, newId);
                 return JsonSerializer.Serialize(new { ok = true, safety = Path.GetFileName(safety) });
             }
             catch (Exception ex)

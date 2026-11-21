@@ -24,12 +24,81 @@ data, and even the stored hash cannot be replayed (the server re-hashes it).
 | `POST /signup` `{username, authHash}` | — | create account, returns bearer token |
 | `POST /signin` `{username, authHash}` | — | verify, returns token + latest blob |
 | `GET /data` | Bearer | fetch encrypted blob |
-| `PUT /data` `{blob}` | Bearer | store encrypted blob (4 MB cap) |
+| `PUT /data` `{blob}` | Bearer | store encrypted blob (4 MB cap); also writes the tiny `meta:<user>` change stamp |
+| `GET /data/meta` | Bearer | cheap change check: `{ ok, updatedAt, bytes }`, no blob |
+| `GET /data/wait?since=<iso>&timeout=<s>` | Bearer | long-poll: answers `{ ok, changed, updatedAt }` as soon as another device pushes, or when the timeout lapses (1-25 s, default 20) |
 | `POST /password` `{newAuthHash}` | Bearer | change auth hash (bumps token version, revoking all existing tokens) |
+| `GET /mpesa/config` | Bearer | M-Pesa feature status: `{ ok, configured, env, shortcode }` |
+| `POST /mpesa/stkpush` `{phone, amount, description?, reference?}` | Bearer | initiate an M-Pesa STK Push; returns `{ checkoutRequestId, customerMessage }` |
+| `GET /mpesa/status?id=<CheckoutRequestID>` | Bearer | poll a payment: `{ ok, status: pending\|success\|failed, receipt?, resultDesc, ... }` |
+| `POST /mpesa/callback?key=<secret>` | key param | webhook Daraja calls with the payment result (always answers 200) |
 
 Failed sign-ins are rate-limited per username and per IP (10 failures per
 15 minutes → HTTP 429). Sign-in failures return one uniform error — the
 server never reveals whether an account exists.
+
+## Change notification (no polling)
+
+`PUT /data` also writes a `meta:<user>` key holding just `{ updatedAt, bytes }`,
+so a client never has to download the (up to 4 MB) blob to find out whether
+anything changed. `GET /data/wait?since=<updatedAt>&timeout=<s>` holds the
+request open until that stamp differs from the caller's — i.e. some other
+device pushed — or the timeout lapses, and the client re-opens it immediately
+afterwards. The desktop app and the Android service each keep one of these
+open, so a change on one device reaches the others in about two seconds
+(one KV read every 2 s per waiting client) instead of waiting out a polling
+interval. `/data/meta` serves the same stamp for a one-shot check — the
+desktop app peeks at it immediately after each upload (**pull-on-save**), so a
+reply that crossed its own push is pulled and merged inside that same save
+round trip rather than after the next waiter wake-up. The peek costs one tiny
+KV read per real upload and is skipped entirely by clients that never upload.
+The wake reply itself carries the current stamp, so a client can also tell its
+own push apart from a foreign one and re-arm without downloading the blob at
+all — the desktop's self-wake now costs zero extra requests.
+
+Records written before the sidecar existed are backfilled from `data:<user>`
+on first read, so nothing needs migrating. Note KV is eventually consistent
+across Cloudflare locations: a waiter normally learns of a push within a couple
+of seconds, and at worst within the usual KV propagation window. Clients that
+meet a server without the endpoints (HTTP 404) fall back to plain polling.
+
+## M-Pesa (Daraja API)
+
+The worker is also a **server-side proxy for Safaricom's Daraja API**, so the
+consumer key/secret and the STK passkey never ship inside the app or touch a
+browser. The dashboard's **M-Pesa** tab sends payment requests here; the worker
+performs the OAuth + STK Push calls, receives Daraja's webhook, and hands the
+result back to the client (which then records the transaction locally).
+
+Secrets are worker-level, configured with wrangler (never commit them):
+
+```bash
+npx wrangler secret put MPESA_CONSUMER_KEY
+npx wrangler secret put MPESA_CONSUMER_SECRET
+npx wrangler secret put MPESA_PASSKEY          # Lipa na M-Pesa Online passkey
+npx wrangler secret put MPESA_SHORTCODE        # paybill/till shortcode
+npx wrangler secret put MPESA_ENV              # "sandbox" or "production"
+# optional:
+npx wrangler secret put MPESA_CALLBACK_SECRET  # auto-generated into KV if omitted
+npx wrangler secret put MPESA_CALLBACK_BASE    # defaults to this worker's origin
+```
+
+Notes:
+
+- Get credentials from the [Safaricom Daraja portal](https://developer.safaricom.co.ke)
+  (an app with *Lipa na M-Pesa Online* enabled). Sandbox shortcode `174379`
+  with the sandbox test credentials works for development.
+- Daraja must be able to reach the callback URL; `*.workers.dev` origins are
+  public HTTPS, so the default callback (`<worker-origin>/mpesa/callback?key=…`)
+  works out of the box. The key is an unguessable secret (env override or
+  auto-generated into KV on first use) because Daraja does not sign callbacks.
+- While a payment is pending, `/mpesa/status` also performs an active STK
+  query against Daraja as a fallback in case the webhook is delayed.
+- STK pushes are rate-limited per user (6 per 15 minutes); each request pings
+  a real phone. Amounts are whole KES, 1–1,000,000.
+- If the secrets are unset, the M-Pesa endpoints return a clean
+  `configured: false` / error response and the dashboard shows the feature as
+  disabled — nothing else in the app is affected.
 
 ## Deploy
 

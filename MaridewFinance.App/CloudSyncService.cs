@@ -30,14 +30,17 @@ namespace MaridewFinance.App
     /// The link (token + encryption key + last-sync stamps) is stored in
     /// %LOCALAPPDATA%\MaridewFinance\cloudsync.json, next to the SQLite
     /// database it protects. Pushes are debounced after every save; pulls run
-    /// on sign-in, on demand ("Sync Now") and every five minutes.
+    /// on sign-in, on demand ("Sync Now") and every minute - plus pull-on-save:
+    /// each upload that lands is checked against the server's meta stamp, so a
+    /// reply from another device that crossed our push is merged in that same
+    /// round trip instead of waiting for the next wake-up.
     /// </summary>
     public class CloudSyncService
     {
         private const string SyncServer = "https://maridew-sync.maridew.workers.dev";
         private const int KdfIterations = 150_000;
         private const int PushDebounceMs = 2_500;
-        private const int PullIntervalMs = 5 * 60 * 1_000;
+        private const int PullIntervalMs = 60 * 1_000;            // every minute
 
         private static readonly string[] TableNames =
         {
@@ -58,6 +61,11 @@ namespace MaridewFinance.App
         private readonly object _pushLock = new();
         private System.Timers.Timer? _pushTimer;
         private System.Timers.Timer? _pullTimer;
+        private CancellationTokenSource? _waitCts;
+        private volatile bool _waitSupported = true;   // false once the server proves it has no /data/wait
+        private int _waitStrikes;                      // consecutive unexpected replies before giving up
+        private volatile bool _metaSupported = true;   // false once the server proves it has no /data/meta
+        private int _metaStrikes;                      // consecutive failed pull-on-save peeks before giving up
         private volatile bool _busy;
         private volatile bool _syncInProgress;
 
@@ -131,6 +139,19 @@ namespace MaridewFinance.App
                     busy = _busy,
                     pendingReload = _state.PendingReload
                 });
+            }
+        }
+
+        /// <summary>
+        /// Bearer token for calling sync-server features directly from the
+        /// dashboard (e.g. the M-Pesa proxy). Empty when cloud sync is off or
+        /// linked to a different desktop user — never leaks across accounts.
+        /// </summary>
+        public string GetSyncToken()
+        {
+            lock (_gate)
+            {
+                return IsEnabledForCurrentUser ? _state.Token : "";
             }
         }
 
@@ -298,57 +319,32 @@ namespace MaridewFinance.App
                 bool cloudChanged = !string.IsNullOrEmpty(serverUpdatedAt)
                     && serverUpdatedAt != _state.LastServerUpdatedAt;
 
-                if (getRes["blob"] is JsonValue bv && bv.TryGetValue<string>(out var blobStr) && !string.IsNullOrEmpty(blobStr))
+                // Only decrypt when the server's copy actually moved: an idle
+                // tick is just a timestamp comparison, so the pull loop can run
+                // every minute without paying AES-GCM + JSON-merge on data this
+                // device already holds.
+                string? pulledFp = null;
+                if (cloudChanged
+                    && getRes["blob"] is JsonValue bv && bv.TryGetValue<string>(out var blobStr) && !string.IsNullOrEmpty(blobStr))
                 {
-                    var encKey = CurrentEncKey();
-                    if (encKey == null)
+                    var mergeErr = MergeServerSnapshot(blobStr, serverUpdatedAt, out pulledFp);
+                    if (mergeErr != null)
                     {
-                        return Fail("Encryption key missing — disable and re-enable sync.");
-                    }
-                    var payload = DecodeBlob(blobStr, encKey);
-                    if (payload == null)
-                    {
-                        SetError("Cloud password changed on another device - Disable, then Enable with your current cloud password to re-link.");
-                        return Fail("Cloud password changed on another device - Disable, then Enable with your current cloud password to re-link.");
-                    }
-                    if (cloudChanged)
-                    {
-                        lock (_gate)
-                        {
-                            MergeCloudIntoDesktop(payload, cloudNewer: true);
-                            _state.LastPullAt = Now();
-                            _state.PendingReload = true;   // dashboard should re-read the DB
-                        }
-                    }
-                    lock (_gate)
-                    {
-                        if (!string.IsNullOrEmpty(serverUpdatedAt))
-                        {
-                            _state.LastServerUpdatedAt = serverUpdatedAt;
-                        }
-                        // Cloud deletions merge in above; adopt them into the
-                        // persistent log too so local rows cannot resurrect them.
-                        var pulled = TombstonesFromPayload(payload);
-                        if (pulled.Count > 0)
-                        {
-                            var tombs = TombstonesFromJson(_state.TombstonesJson);
-                            foreach (var grp in pulled)
-                            {
-                                foreach (var kv in grp.Value)
-                                {
-                                    RecordTombstone(tombs, grp.Key, kv.Key, kv.Value);
-                                }
-                            }
-                            _state.TombstonesJson = TombstonesToJson(tombs);
-                            SaveStateLocked();
-                        }
+                        return Fail(mergeErr);
                     }
                 }
 
                 // Always finish with a push so the server converges to the union.
                 // (PushAsync persists the in-flight tombstone log on success, so
-                // deletions we pushed also guard this device from now on.)
-                await PushAsync();
+                // deletions we pushed also guard this device from now on.) When
+                // the pull above already produced byte-identical content the
+                // upload is skipped - the cloud holds this union already.
+                if (await PushAsync(pulledFp))
+                {
+                    // Pull-on-save: our upload landed, so check whether a reply
+                    // from the phone crossed it while we were saving.
+                    await PullOnSaveAsync();
+                }
 
                 lock (_gate)
                 {
@@ -367,6 +363,141 @@ namespace MaridewFinance.App
                 _busy = false;
                 _syncInProgress = false;
             }
+        }
+
+        /// <summary>
+        /// Decodes one server snapshot and merges it into the desktop database
+        /// (union by id, cloud wins conflicts), adopts the payload's tombstones
+        /// into the persistent log and remembers the server stamp. Returns null
+        /// on success, or the message to surface when the blob cannot be read
+        /// with this device's key (the password-change case also records itself
+        /// as the service error). <paramref name="payloadFp"/> receives the
+        /// fingerprint of the merged plaintext, so a caller can tell whether the
+        /// local union still differs from what the server already holds.
+        /// </summary>
+        private string? MergeServerSnapshot(string blobStr, string? serverUpdatedAt, out string? payloadFp)
+        {
+            payloadFp = null;
+            var encKey = CurrentEncKey();
+            if (encKey == null)
+            {
+                return "Encryption key missing — disable and re-enable sync.";
+            }
+            var payload = DecodeBlob(blobStr, encKey);
+            if (payload == null)
+            {
+                SetError("Cloud password changed on another device - Disable, then Enable with your current cloud password to re-link.");
+                return "Cloud password changed on another device - Disable, then Enable with your current cloud password to re-link.";
+            }
+            payloadFp = Fingerprint(payload);
+            lock (_gate)
+            {
+                MergeCloudIntoDesktop(payload, cloudNewer: true);
+                _state.LastPullAt = Now();
+                _state.PendingReload = true;   // dashboard should re-read the DB
+
+                if (!string.IsNullOrEmpty(serverUpdatedAt))
+                {
+                    _state.LastServerUpdatedAt = serverUpdatedAt;
+                }
+                // Cloud deletions merge in above; adopt them into the
+                // persistent log too so local rows cannot resurrect them.
+                var pulled = TombstonesFromPayload(payload);
+                if (pulled.Count > 0)
+                {
+                    var tombs = TombstonesFromJson(_state.TombstonesJson);
+                    foreach (var grp in pulled)
+                    {
+                        foreach (var kv in grp.Value)
+                        {
+                            RecordTombstone(tombs, grp.Key, kv.Key, kv.Value);
+                        }
+                    }
+                    _state.TombstonesJson = TombstonesToJson(tombs);
+                    SaveStateLocked();
+                }
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// Pull-on-save: runs the moment an upload actually reached the server.
+        /// It peeks at the meta sidecar (one ~50-byte read instead of the whole
+        /// blob) and, when the stamp is already past our own write - a reply
+        /// from another device crossed our push while it was in flight - pulls
+        /// that reply and pushes the resulting union, so a desktop save and the
+        /// phone's reply converge inside this one round trip instead of after
+        /// the next long-poll wake-up. Deliberately bounded to one follow-up
+        /// pull+push; later changes stay the parked /data/wait's job. A silent
+        /// no-op when nothing moved, when the worker predates /data/meta, or
+        /// when offline: a failed peek must never turn a successful save into
+        /// an error, and the strictly-newer stamp check keeps a stale edge read
+        /// from re-merging older data.
+        /// </summary>
+        /// <summary>
+        /// Reads the meta sidecar's stamp - one tiny read, never the blob - or
+        /// null when the worker predates /data/meta, the read fails, or there
+        /// is no stamp to report. Three misses in a row disable the peek for
+        /// this session, so an older server is not charged for it on every save
+        /// or every wake.
+        /// </summary>
+        private async Task<string?> ReadMetaStampAsync()
+        {
+            if (!_metaSupported) return null;
+            var meta = await CloudApi(HttpMethod.Get, "/data/meta", _state.Token);
+            if (meta == null || !IsOk(meta))
+            {
+                // Older worker (404) or a fault.
+                if (Interlocked.Increment(ref _metaStrikes) >= 3) _metaSupported = false;
+                return null;
+            }
+            Interlocked.Exchange(ref _metaStrikes, 0);
+            return meta["updatedAt"] is JsonValue mv && mv.TryGetValue<string>(out var stamp) ? stamp : null;
+        }
+
+        private async Task PullOnSaveAsync()
+        {
+            try
+            {
+                var metaStamp = await ReadMetaStampAsync();
+                if (string.IsNullOrEmpty(metaStamp)) return;   // old worker, fault, or no stamp
+
+                string mine;
+                lock (_gate) { mine = _state.LastServerUpdatedAt ?? ""; }
+                if (!StampIsNewer(metaStamp, mine)) return;   // nobody replied: we are converged
+
+                var getRes = await CloudApi(HttpMethod.Get, "/data", _state.Token);
+                if (getRes == null || !IsOk(getRes)) return;
+                string? serverUpdatedAt = null;
+                if (getRes["updatedAt"] is JsonValue guv && guv.TryGetValue<string>(out var gs)) serverUpdatedAt = gs;
+                // Re-check against our own stamp: a slow or stale edge can hand
+                // back what we already hold, which must not be re-merged.
+                if (!StampIsNewer(serverUpdatedAt, mine)) return;
+                if (!(getRes["blob"] is JsonValue pbv && pbv.TryGetValue<string>(out var blobStr) && !string.IsNullOrEmpty(blobStr))) return;
+
+                var mergeErr = MergeServerSnapshot(blobStr, serverUpdatedAt, out var pulledFp);
+                if (mergeErr != null) return;   // already surfaced by the merge
+
+                await PushAsync(pulledFp);      // upload the union only if it differs
+            }
+            catch
+            {
+                // Best effort only: the parked waiter and the pull timer still
+                // deliver anything this peek did not catch.
+            }
+        }
+
+        /// <summary>
+        /// True when <paramref name="candidate"/> is a strictly newer server
+        /// stamp than this device's own. Stamps are UTC ISO-8601, so ordinal
+        /// comparison is chronological; an equal or older value (a stale edge
+        /// read, or our own write coming back) is never somebody else's reply.
+        /// </summary>
+        internal static bool StampIsNewer(string? candidate, string? ownStamp)
+        {
+            if (string.IsNullOrEmpty(candidate)) return false;
+            if (string.IsNullOrEmpty(ownStamp)) return true;   // no baseline of our own yet
+            return string.CompareOrdinal(candidate, ownStamp) > 0;
         }
 
         /// <summary>
@@ -446,6 +577,7 @@ namespace MaridewFinance.App
                 }
             };
             _pullTimer.Start();
+            StartWaitLoop();
 
             // Kick off an initial catch-up sync shortly after startup.
             Task.Run(async () =>
@@ -456,6 +588,123 @@ namespace MaridewFinance.App
                     await SyncNowAsync();
                 }
             });
+        }
+
+        /// <summary>
+        /// Long-polls GET /data/wait: the request stays open until the server's
+        /// copy differs from what this device last saw (a push from the web
+        /// edition or the phone) or ~20 s pass, and is re-opened immediately
+        /// after. A change from another device therefore merges within a couple
+        /// of seconds instead of waiting out the pull timer, which stays as the
+        /// fallback for older servers and for stretches without network. A wake
+        /// caused by THIS device's own upload - the parked request was opened
+        /// with the pre-save stamp - is recognised by its stamp and skipped, so
+        /// a save never costs a full-blob GET just to learn nothing changed.
+        /// </summary>
+        private void StartWaitLoop()
+        {
+            if (!_waitSupported) return;
+            _waitCts?.Cancel();
+            _waitCts?.Dispose();
+            var cts = new CancellationTokenSource();
+            _waitCts = cts;
+            _ = Task.Run(() => WaitLoopAsync(cts.Token));
+        }
+
+        private async Task WaitLoopAsync(CancellationToken ct)
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                try
+                {
+                    if (!IsEnabledForCurrentUser || string.IsNullOrEmpty(_state.Token))
+                    {
+                        await Task.Delay(5_000, ct);
+                        continue;
+                    }
+
+                    string since;
+                    lock (_gate) { since = _state.LastServerUpdatedAt; }
+
+                    var wait = await CloudApi(HttpMethod.Get,
+                        "/data/wait?since=" + Uri.EscapeDataString(since ?? "") + "&timeout=20",
+                        _state.Token);
+
+                    if (wait == null || !wait.ContainsKey("changed"))
+                    {
+                        // The server answered but not with a wait result: either
+                        // an older worker (404 "Not found.") or a fault. Three
+                        // in a row means the endpoint simply does not exist -
+                        // stop long-polling and let the pull timer drive sync.
+                        if (Interlocked.Increment(ref _waitStrikes) >= 3)
+                        {
+                            _waitSupported = false;
+                            return;
+                        }
+                        await Task.Delay(5_000, ct);
+                        continue;
+                    }
+                    Interlocked.Exchange(ref _waitStrikes, 0);
+
+                    if (wait["changed"] is JsonValue cv && cv.TryGetValue<bool>(out var changed) && changed
+                        && !_busy && !_syncInProgress && IsEnabledForCurrentUser)
+                    {
+                        // The parked request carries the pre-save stamp, so our
+                        // own upload wakes it too. Check the cheap stamp first:
+                        // otherwise every save downloads the whole blob (up to
+                        // 4 MB) only for the merge to find nothing new.
+                        if (await WakeRequiresSyncAsync(wait))
+                        {
+                            await SyncNowAsync();
+                        }
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+                catch
+                {
+                    // Offline or the server went away: back off, then try again.
+                    // The pull timer keeps syncing regardless.
+                    try { await Task.Delay(10_000, ct); }
+                    catch (OperationCanceledException) { return; }
+                }
+            }
+        }
+
+        /// <summary>
+        /// Decides whether a /data/wait wake is worth a full sync.
+        /// <paramref name="wakeStamp"/> is the stamp the wake reply itself
+        /// carried; <paramref name="metaStamp"/> answers instead when it did
+        /// not. A stamp at or below our own <paramref name="ownStamp"/> is our
+        /// own upload echoing back through the parked request - there is
+        /// nothing to pull, and the full-blob GET would only conclude "no
+        /// change". A newer stamp is another device's reply and must sync.
+        /// With no evidence at all we sync anyway: skipping on a guess could
+        /// hide a real change, while a stale edge read self-corrects - the
+        /// loop re-arms with our current stamp and the next poll sees past it.
+        /// </summary>
+        internal static bool WakeRequiresSync(string? wakeStamp, string? metaStamp, string? ownStamp)
+        {
+            var stamp = !string.IsNullOrEmpty(wakeStamp) ? wakeStamp : metaStamp;
+            if (string.IsNullOrEmpty(stamp)) return true;
+            return StampIsNewer(stamp, ownStamp);
+        }
+
+        private async Task<bool> WakeRequiresSyncAsync(JsonObject wait)
+        {
+            string mine;
+            lock (_gate) { mine = _state.LastServerUpdatedAt ?? ""; }
+
+            string? wakeStamp = null;
+            if (wait["updatedAt"] is JsonValue uv && uv.TryGetValue<string>(out var ws)) wakeStamp = ws;
+            if (!string.IsNullOrEmpty(wakeStamp)) return WakeRequiresSync(wakeStamp, null, mine);
+
+            // Wake reply without a stamp of its own: ask the sidecar - one tiny
+            // read - rather than downloading the blob to find out.
+            var metaStamp = await ReadMetaStampAsync();
+            return WakeRequiresSync(null, metaStamp, mine);
         }
 
         /// <summary>Call after a desktop sign-in: resumes the link if one exists.</summary>
@@ -556,16 +805,25 @@ namespace MaridewFinance.App
 
         // ---------------------------------------------------------- plumbing
 
-        private async Task PushAsync()
+        /// <summary>
+        /// Uploads the local database. Returns true only when a PUT actually
+        /// reached the server - that is what gates pull-on-save, since an idle
+        /// sync that uploaded nothing has no reply to catch.
+        /// <paramref name="serverFingerprint"/> is the fingerprint of the
+        /// payload just pulled: an equal hash means the cloud already holds
+        /// exactly this union, so the upload is skipped (and the fingerprint
+        /// recorded as ours, so idle syncs stop re-sending identical bytes).
+        /// </summary>
+        private async Task<bool> PushAsync(string? serverFingerprint = null)
         {
             var bridge = App.Bridge;
-            if (bridge == null) return;
+            if (bridge == null) return false;
 
             var encKey = CurrentEncKey();
-            if (encKey == null) return;
+            if (encKey == null) return false;
 
             var tables = JsonNode.Parse(bridge.LoadAll()) as JsonObject;
-            if (tables == null) return;
+            if (tables == null) return false;
 
             JsonObject settings = new();
             try
@@ -615,7 +873,16 @@ namespace MaridewFinance.App
             {
                 if (!string.IsNullOrEmpty(_state.LastPushFingerprint) && fingerprint == _state.LastPushFingerprint)
                 {
-                    return;
+                    return false;
+                }
+                if (serverFingerprint != null && fingerprint == serverFingerprint)
+                {
+                    // The cloud already holds this exact union - we just pulled
+                    // it - so there is nothing to upload. Remember it as our
+                    // last push so the next idle sync agrees.
+                    _state.LastPushFingerprint = fingerprint;
+                    SaveStateLocked();
+                    return false;
                 }
             }
 
@@ -636,6 +903,7 @@ namespace MaridewFinance.App
                     }
                     SaveStateLocked();
                 }
+                return true;
             }
             else
             {
@@ -654,6 +922,7 @@ namespace MaridewFinance.App
                     _sessionTombstones = failed;
                 }
                 SetError(put?["error"]?.GetValue<string>() ?? "Cloud push failed.");
+                return false;
             }
         }
 
@@ -1198,6 +1467,10 @@ namespace MaridewFinance.App
             _pullTimer?.Stop();
             _pullTimer?.Dispose();
             _pullTimer = null;
+
+            _waitCts?.Cancel();
+            _waitCts?.Dispose();
+            _waitCts = null;
         }
 
         private void SetError(string message)

@@ -305,6 +305,7 @@
         return getCloudToken(uid).then(function (token) {
             if (!token) return;
             return cloudApi('/data', { headers: { Authorization: 'Bearer ' + token } }).then(function (res) {
+                if (res && res.ok && res.updatedAt) _lastUpdatedAt = res.updatedAt;
                 if (!res.ok || !res.blob) return;
                 return decryptPayload(encKey, res.blob).then(function (payload) {
                     return applyCloudPayload(uid, payload);
@@ -315,6 +316,7 @@
 
     var _pushTimer = null;
     var _lastAppliedFp = null;   // payload fingerprint already merged/applied
+    var _lastUpdatedAt = null;   // server stamp this client has already absorbed
 
     // The sync worker rejects uploads above 4 MB; surface a warning well
     // before that so users can archive instead of hitting a hard failure.
@@ -327,6 +329,21 @@
         if (!SYNC_SERVER) return;
         if (_pushTimer) clearTimeout(_pushTimer);
         _pushTimer = setTimeout(syncAllToCloud, 2500);
+    }
+
+    // Change notification: /data/wait holds the request open until the server's
+    // copy differs from `since` (another device pushed) or ~20 s pass, and the
+    // caller re-opens it right away - so a save elsewhere lands in seconds
+    // instead of waiting out a polling interval. Resolves to { ok, changed,
+    // updatedAt }; null when there is no session yet, or { ok: false } from a
+    // server that predates the endpoint (callers then fall back to polling).
+    function waitForCloudChange(uid, since, timeoutSec) {
+        if (!SYNC_SERVER) return Promise.resolve(null);
+        return getCloudToken(uid).then(function (token) {
+            if (!token) return null;
+            return cloudApi('/data/wait?since=' + encodeURIComponent(since || '') + '&timeout=' + (timeoutSec || 20),
+                { headers: { Authorization: 'Bearer ' + token } });
+        })['catch'](function () { return { ok: false, network: true }; });
     }
     // One full cloud round trip for the signed-in user: pull-merge first, then
     // push local tables + settings + tombstones. Only runs when triggered by a
@@ -347,6 +364,7 @@
                             // stale (rows deleted here can still exist in the cloud from
                             // another device). Merging first prevents resurrecting them.
                             return cloudApi('/data', { headers: { Authorization: 'Bearer ' + token } }).then(function (cur) {
+                                if (cur && cur.ok && cur.updatedAt) _lastUpdatedAt = cur.updatedAt;
                                 if (cur && cur.ok && cur.blob) {
                                     return decryptPayload(encKey, cur.blob).then(function (cloudPayload) {
                                         return applyCloudPayload(uid, cloudPayload).then(function () {
@@ -364,6 +382,7 @@
                                     return cloudApi('/data', { method: 'PUT', headers: { Authorization: 'Bearer ' + token }, body: JSON.stringify({ blob: blob }) }).then(function (res) {
                                         if (res && res.ok) {
                                             _lastAppliedFp = JSON.stringify(payload.tables);   // server now holds exactly this
+                                            _lastUpdatedAt = res.updatedAt || _lastUpdatedAt;  // don't notify ourselves of our own push
                                         }
                                     });
                                 });
@@ -387,6 +406,7 @@
                 if (!encKey) return { ok: false, reason: 'no-key' };
                 return cloudApi('/data', { headers: { Authorization: 'Bearer ' + token } }).then(function (res) {
                     if (!res.ok) return { ok: false, reason: 'http' };
+                    if (res.updatedAt) _lastUpdatedAt = res.updatedAt;
                     var cloudPayload = null;
                     var pullStep = (res.blob && doPull
                         ? decryptPayload(encKey, res.blob).then(function (p) { cloudPayload = p; return applyCloudPayload(uid, p); })
@@ -409,6 +429,7 @@
                                         return cloudApi('/data', { method: 'PUT', headers: { Authorization: 'Bearer ' + token }, body: JSON.stringify({ blob: blob }) }).then(function (put) {
                                             if (!(put && put.ok)) return { ok: false, reason: 'http', updatedAt: res.updatedAt || null };
                                             _lastAppliedFp = localFp;   // server now holds exactly this
+                                            _lastUpdatedAt = put.updatedAt || _lastUpdatedAt;   // skip our own push in the wait loop
                                             return { ok: true, pushed: true, changed: !!pulledChanged, updatedAt: put.updatedAt || null, warning: sizeWarn };
                                         });
                                     });
@@ -935,6 +956,13 @@
             });
             });
         },
+        // Cloud-sync bearer token for the signed-in user ('' when signed out
+        // or cloud sync is off). Exposed so dashboard features that call the
+        // sync server directly (e.g. M-Pesa) reuse the existing session.
+        GetCloudToken: function () {
+            if (!SYNC_SERVER || !_currentUserId) return Promise.resolve('');
+            return getCloudToken(_currentUserId)['catch'](function () { return ''; });
+        },
         LoadSettings: function () {
             return withUser(loadSettingsObj).then(function (o) { return JSON.stringify(o); });
         },
@@ -1038,13 +1066,44 @@
                             resolve(fail('That file is not a Maridew Finance web export.'));
                             return;
                         }
+                        var at = new Date().toISOString();
                         var ops = TABLES.map(function (tb) {
                             return withUser(function (uid) {
-                                return dbPut(STORE_DATA, { k: dataKey(uid, tb), rows: payload.tables[tb] || [] });
+                                var incoming = payload.tables[tb] || [];
+                                // Diff against what this browser held: rows the
+                                // import removes become tombstones, or the next
+                                // union merge with the cloud resurrects them —
+                                // "replaces your data" used to silently MERGE
+                                // with the old cloud copy (old P0). Conversely,
+                                // re-importing previously deleted rows clears
+                                // their tombstones so the restore actually lands.
+                                return getTombstones(uid).then(function (tombs) {
+                                    return dbGet(STORE_DATA, dataKey(uid, tb)).then(function (prev) {
+                                        var before = (prev && prev.rows) || [];
+                                        var have = {};
+                                        incoming.forEach(function (r) { if (r && r.id != null) have[String(r.id)] = true; });
+                                        var removed = [];
+                                        before.forEach(function (r) {
+                                            if (r && r.id != null && !have[String(r.id)]) removed.push(r.id);
+                                        });
+                                        var readded = [];
+                                        incoming.forEach(function (r) {
+                                            if (r && r.id != null && tombstonedIds(tombs, tb).indexOf(Number(r.id)) >= 0) readded.push(r.id);
+                                        });
+                                        var changed = removed.length > 0 || readded.length > 0;
+                                        if (removed.length) recordTombstones(tombs, tb, removed, at);
+                                        readded.forEach(function (id) { delete (tombs[tb] || {})[String(id)]; });
+                                        var put = changed ? putTombstones(uid, tombs) : Promise.resolve();
+                                        return put.then(function () {
+                                            return dbPut(STORE_DATA, { k: dataKey(uid, tb), rows: incoming });
+                                        });
+                                    });
+                                });
                             });
                         });
                         ops.push(withUser(saveSettingsObj));
                         Promise.all(ops).then(function () {
+                            scheduleCloudPush();   // ship the removals now; don't wait for a local edit
                             resolve(JSON.stringify({ ok: true }));
                             setTimeout(function () { window.location.reload(); }, 400);
                         })['catch'](function (e) { resolve(fail((e && e.message) || 'Import failed.')); });
@@ -1162,6 +1221,40 @@
                 })['catch'](function (e) { return JSON.stringify({ ok: false, reason: 'error', error: (e && e.message) || String(e) }); });
             }
         };
+
+        // Seconds-level background sync: park on /data/wait and run one full
+        // sync the moment another device pushes. The native 5-minute tick
+        // (SyncService) stays as the Doze/reboot backstop - and it reloads this
+        // page on every tick, which simply re-creates this loop.
+        (function headlessNotifyLoop() {
+            var waitStreak = 0, legacyMode = false, inFlight = false, timer = null;
+            function next(ms) { if (timer) clearTimeout(timer); timer = setTimeout(loop, ms); }
+            function loop() {
+                if (inFlight || legacyMode) return;   // legacy: the native tick alone drives sync
+                inFlight = true;
+                var release = function (ms) { inFlight = false; next(ms); };
+                sessionReady().then(function (uid) {
+                    if (!uid) { release(60000); return null; }
+                    return waitForCloudChange(uid, _lastUpdatedAt, 20).then(function (res) {
+                        if (res === null) { release(60000); return; }        // no session yet
+                        if (!res.ok || typeof res.changed !== 'boolean') {
+                            if (res.network) { release(15000); return; }   // offline: no strikes
+                            if (++waitStreak >= 3) { legacyMode = true; release(0); return; }
+                            release(5000);
+                            return;
+                        }
+                        waitStreak = 0;
+                        if (!res.changed) { release(0); return; }            // full timeout: re-arm
+                        return headlessSync(uid).then(function (r) {
+                            if (r && r.ok && r.updatedAt) _lastUpdatedAt = r.updatedAt;
+                            release(r && r.ok ? 0 : 15000);
+                        });
+                    });
+                })['catch'](function () { release(15000); });
+            }
+            next(3000);
+        })();
+
         return;
     }
 
@@ -1201,36 +1294,111 @@
 
     // ------------------------------------------------ desktop → web pull loop
     // The desktop app pushes its whole encrypted database after every change;
-    // this poller merges new cloud payloads into this browser and nudges the
+    // this loop merges new cloud payloads into this browser and nudges the
     // dashboard to re-render when desktop entries actually arrived.
+    //
+    // It parks on /data/wait (a long-poll) so a save on another device shows
+    // up within a couple of seconds, and only falls back to the plain 20 s
+    // poll when the sync server predates that endpoint.
+    // ---------------------------------------------------- reload-when-idle
+    // A remote change merges into IndexedDB immediately, but the visible page
+    // only re-renders via reload. Never reload while the user is mid-form
+    // (open overlay, lock screen, or a focused field) — it used to discard
+    // half-typed transactions the moment another device saved (old P0).
+    // The flag stays pending and this timer retries until the user is idle.
+    var _reloadTimer = null;
+    function pageBusyForReload() {
+        if (document.getElementById('mw-lock')) return true;
+        var overlays = document.querySelectorAll('.fixed.inset-0');
+        for (var i = 0; i < overlays.length; i++) {
+            if (!overlays[i].classList.contains('hidden')) return true;
+        }
+        var ae = document.activeElement;
+        return !!(ae && ae !== document.body
+            && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA'
+                || ae.tagName === 'SELECT' || ae.isContentEditable));
+    }
+    function reloadWhenIdle() {
+        if (_reloadTimer) return;
+        _reloadTimer = setInterval(function () {
+            if (pageBusyForReload()) return;
+            clearInterval(_reloadTimer);
+            _reloadTimer = null;
+            window.location.reload();
+        }, 3000);
+    }
+
     function startCloudPoller(uid) {
         if (_pollerStarted) return;
         _pollerStarted = true;
-        var busy = false;
-        function done() { busy = false; }
-        setInterval(function () {
-            if (busy || document.hidden) return;         // one tick at a time; skip when hidden
-            busy = true;
-            getCloudToken(uid).then(function (token) {
-                if (!token) return;
-                cloudApi('/data', { headers: { Authorization: 'Bearer ' + token } }).then(function (res) {
-                    if (!res.ok || !res.blob) return;
+        var waitStreak = 0;      // consecutive replies without a `changed` field
+        var legacyMode = false;  // old server: keep the historical 20 s poll
+        var inFlight = false;
+        var timer = null;
+
+        function next(ms) {
+            if (timer) clearTimeout(timer);
+            timer = setTimeout(loop, ms);
+        }
+
+        // One GET /data + merge + optional re-render. Resolves true when the
+        // server answered, false on any network/apply failure.
+        function pullOnce() {
+            return getCloudToken(uid).then(function (token) {
+                if (!token) return false;
+                return cloudApi('/data', { headers: { Authorization: 'Bearer ' + token } }).then(function (res) {
+                    if (!res.ok) return false;
+                    if (res.updatedAt) _lastUpdatedAt = res.updatedAt;
+                    if (!res.blob) return true;
                     var fp = JSON.stringify(res.blob);   // cheap pre-decrypt change check
-                    if (fp === _lastBlobStr) return;
+                    if (fp === _lastBlobStr) return true;
                     return getCloudEncKey(uid).then(function (encKey) {
-                        if (!encKey) return;
+                        if (!encKey) return true;
                         return decryptPayload(encKey, res.blob).then(function (payload) {
                             return applyCloudPayload(uid, payload).then(function (changed) {
                                 _lastBlobStr = fp;       // fingerprint only after a clean apply
                                 if (changed) {
-                                    window.location.reload();            // re-render from merged cache
+                                    reloadWhenIdle();   // re-render from merged cache — but never mid-form
                                 }
+                                return true;
                             });
                         });
                     });
                 });
-            })['catch'](function () { /* offline or failed apply: retry next tick */ })
-               ['then'](done, done);                    // always free the next tick
-        }, 20000);
+            })['catch'](function () { return false; });   // offline: caller backs off
+        }
+
+        function loop() {
+            if (inFlight) return;
+            // Hidden tabs do no cloud work at all (as before); the visibility
+            // listener below re-arms immediately instead of waiting it out.
+            if (document.hidden) { next(10000); return; }
+            inFlight = true;
+            var release = function (ms) { inFlight = false; next(ms); };
+
+            if (legacyMode) { pullOnce()['then'](function () { release(20000); }); return; }
+
+            waitForCloudChange(uid, _lastUpdatedAt, 20).then(function (res) {
+                if (res === null) { release(60000); return; }        // no session yet
+                if (!res.ok || typeof res.changed !== 'boolean') {
+                    // Old worker (404) or a transient fault. Three strikes and
+                    // the long-poll is off for good; the 20 s poll still keeps
+                    // this tab in sync either way. Plain network failures are
+                    // not strikes - they just back off and retry.
+                    if (res.network) { release(10000); return; }
+                    if (++waitStreak >= 3) { legacyMode = true; release(20000); return; }
+                    release(5000);
+                    return;
+                }
+                waitStreak = 0;
+                if (!res.changed) { release(0); return; }            // full timeout: re-arm
+                pullOnce()['then'](function (ok) { release(ok ? 0 : 5000); });
+            })['catch'](function () { release(10000); });
+        }
+
+        document.addEventListener('visibilitychange', function () {
+            if (!document.hidden) next(0);
+        });
+        loop();
     }
 })();
