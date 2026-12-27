@@ -44,12 +44,20 @@
  *   GET  /data/meta (Bearer)                      -> { ok, updatedAt, bytes }
  *   GET  /data/wait?since=<iso>&timeout=<s> (Bearer) -> { ok, changed, updatedAt }
  *   POST /password  { newAuthHash } (Bearer)      -> { ok }
+ *   GET  /auth/google/config                      -> { ok, enabled }
+ *   GET  /auth/google/start?redirect=&state=      -> 302 to Google sign-in
+ *   GET  /auth/google/callback                    -> Google returns here; 302 back to the app
+ *   POST /auth/google/exchange { code }           -> { ok, token, username, email, googleSub, created }
  *   GET  /mpesa/config   (Bearer)                 -> { ok, configured, env }
  *   POST /mpesa/stkpush  { phone, amount, ... }   -> { ok, checkoutRequestId }
  *   GET  /mpesa/status?id=... (Bearer)            -> { ok, status, ... }
  *   POST /mpesa/callback?key=...                  -> Daraja webhook (always 200)
  *
  * Bindings: SYNC_KV (kv_namespace), TOKEN_SECRET (secret_text).
+ * Optional Google sign-in secrets (set with `npx wrangler secret put ...`):
+ *   GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET (OAuth client of type "Web
+ *   application"; redirect URI <worker-origin>/auth/google/callback).
+ *   GOOGLE_ALLOWED_REDIRECTS optionally adds comma-separated return-URL prefixes.
  * Optional M-Pesa secrets (set with `npx wrangler secret put ...`):
  *   MPESA_CONSUMER_KEY, MPESA_CONSUMER_SECRET, MPESA_PASSKEY, MPESA_SHORTCODE,
  *   MPESA_ENV ("sandbox"|"production", default sandbox),
@@ -214,12 +222,140 @@ export default {
         for (let a = 0; a < 3 && !raw; a++) { await sleep(500); raw = await env.SYNC_KV.get(key); }
         if (!raw) return json({ ok: false, error: 'Account missing.' }, cors, 404);
         const record = JSON.parse(raw);
+        if (record.googleSub) {
+          return json({ ok: false, error: 'This account signs in with Google. Your password is managed by Google.' }, cors, 400);
+        }
         record.authHash = await serverHash(newAuthHash);
         // Bump the token version: every token issued before this change
         // (a lost phone, an old browser) stops authenticating immediately.
         record.tv = (record.tv || 1) + 1;
         await env.SYNC_KV.put(key, JSON.stringify(record));
         return json({ ok: true, tv: record.tv }, cors);
+      }
+
+      // ------------------------------------------------- Google sign-in
+      // "Continue with Google": the worker brokers the OAuth redirect so the
+      // web edition, the Android app and the desktop app all share ONE OAuth
+      // client (GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET on this worker). The
+      // browser/desktop app never talks to Google directly.
+      if (url.pathname === '/auth/google/config' && request.method === 'GET') {
+        return json({ ok: true, enabled: !!(env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET) }, cors);
+      }
+
+      if (url.pathname === '/auth/google/start' && request.method === 'GET') {
+        const redirect = url.searchParams.get('redirect') || '';
+        const clientState = url.searchParams.get('state') || '';
+        if (!env.GOOGLE_CLIENT_ID || !env.GOOGLE_CLIENT_SECRET) {
+          if (googleRedirectAllowed(env, redirect)) {
+            return redirectTo(googleAppend(redirect, { google_error: 'not_configured', state: clientState }));
+          }
+          return json({ ok: false, error: 'Google sign-in is not configured on this server yet.' }, cors, 503);
+        }
+        if (!googleRedirectAllowed(env, redirect)) {
+          return json({ ok: false, error: 'Redirect not allowed.' }, cors, 400);
+        }
+        const signed = await googleSignState(env, { redirect, state: clientState, t: Date.now() });
+        const authUrl = 'https://accounts.google.com/o/oauth2/v2/auth?' + new URLSearchParams({
+          client_id: env.GOOGLE_CLIENT_ID,
+          redirect_uri: googleCallbackUrl(url.origin),
+          response_type: 'code',
+          scope: 'openid email profile',
+          state: signed,
+          prompt: 'select_account',
+          access_type: 'online',
+        }).toString();
+        return redirectTo(authUrl);
+      }
+
+      if (url.pathname === '/auth/google/callback' && request.method === 'GET') {
+        const st = await googleReadState(env, url.searchParams.get('state') || '');
+        if (!st) return json({ ok: false, error: 'Sign-in session expired. Go back and try again.' }, cors, 400);
+        const back = (params) => redirectTo(googleAppend(st.redirect, Object.assign({ state: st.state }, params)));
+        const oauthErr = url.searchParams.get('error');
+        if (oauthErr) {
+          return back({ google_error: oauthErr === 'access_denied' ? 'cancelled' : 'oauth_failed' });
+        }
+        const code = url.searchParams.get('code') || '';
+        if (!code) return back({ google_error: 'oauth_failed' });
+
+        // Exchange the authorization code for Google's ID token.
+        let claims = null;
+        try {
+          const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: new URLSearchParams({
+              code,
+              client_id: env.GOOGLE_CLIENT_ID,
+              client_secret: env.GOOGLE_CLIENT_SECRET,
+              redirect_uri: googleCallbackUrl(url.origin),
+              grant_type: 'authorization_code',
+            }).toString(),
+          });
+          const tokens = await tokenRes.json().catch(() => ({}));
+          if (tokenRes.ok && tokens.id_token) claims = decodeJwtPayload(tokens.id_token);
+        } catch { /* treat as verification failure */ }
+
+        const verified = verifyGoogleClaims(claims, env.GOOGLE_CLIENT_ID);
+        if (!verified) return back({ google_error: 'verify_failed' });
+
+        const name = normName(verified.email);
+        const key = 'user:' + name;
+        let raw = await env.SYNC_KV.get(key);
+        for (let a = 0; a < 3 && !raw; a++) { await sleep(300); raw = await env.SYNC_KV.get(key); }
+        let created = false;
+        if (raw) {
+          const record = safeParse(raw);
+          if (record.googleSub) {
+            if (record.googleSub !== verified.sub) return back({ google_error: 'email_in_use' });
+          } else {
+            // A password account owns this email: never let Google take it over.
+            return back({ google_error: 'password_account' });
+          }
+        } else {
+          const record = {
+            googleSub: verified.sub,
+            googleEmail: verified.email,
+            name: verified.name || '',
+            tv: 1,
+            createdAt: new Date().toISOString(),
+          };
+          await env.SYNC_KV.put(key, JSON.stringify(record));
+          created = true;
+        }
+
+        // Hand the client a one-time code instead of putting the bearer token
+        // in a redirect URL (browser history / referrer could leak it).
+        const oneTime = randomHex(24);
+        await env.SYNC_KV.put('googlecode:' + oneTime,
+          JSON.stringify({ name, sub: verified.sub, email: verified.email, created }),
+          { expirationTtl: 300 });
+        return back({ google_code: oneTime });
+      }
+
+      if (url.pathname === '/auth/google/exchange' && request.method === 'POST') {
+        const { code } = await body(request);
+        const key = 'googlecode:' + String(code || '');
+        const raw = code ? await env.SYNC_KV.get(key) : null;
+        if (!raw) return json({ ok: false, error: 'Google sign-in expired. Try again.' }, cors, 400);
+        try { await env.SYNC_KV.delete(key); } catch { /* single-use is best effort */ }
+        const ticket = safeParse(raw);
+        const userRaw = ticket.name ? await env.SYNC_KV.get('user:' + ticket.name) : null;
+        if (!userRaw) return json({ ok: false, error: 'Account missing.' }, cors, 404);
+        const record = safeParse(userRaw);
+        if (!record.googleSub || record.googleSub !== ticket.sub) {
+          return json({ ok: false, error: 'Account mismatch.' }, cors, 401);
+        }
+        const token = await issueToken(env, ticket.name, record.tv || 1);
+        return json({
+          ok: true,
+          token,
+          username: ticket.name,
+          email: ticket.email || ticket.name,
+          googleSub: ticket.sub,
+          name: record.name || '',
+          created: !!ticket.created,
+        }, cors);
       }
 
       // ------------------------------------------------- M-Pesa (Daraja)
@@ -371,6 +507,125 @@ async function serverHash(authHash) {
   return [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, '0')).join('');
 }
 
+// ------------------------------------------------- Google sign-in helpers
+function googleCallbackUrl(origin) {
+  return String(origin).replace(/\/+$/, '') + '/auth/google/callback';
+}
+
+function googleAppend(target, params) {
+  try {
+    const u = new URL(target);
+    for (const k of Object.keys(params)) {
+      if (params[k] !== undefined && params[k] !== null && params[k] !== '') {
+        u.searchParams.set(k, String(params[k]));
+      }
+    }
+    return u.toString();
+  } catch { return target; }
+}
+
+// Response.redirect() refuses non-http schemes in some runtimes, so build the
+// 302 ourselves (the Android app returns through its own deep-link scheme).
+function redirectTo(location) {
+  return new Response(null, {
+    status: 302,
+    headers: { Location: location, 'Cache-Control': 'no-store' },
+  });
+}
+
+// Only return to addresses the apps really use: this project's GitHub Pages
+// edition, the Android app's private origin + deep link, and loopback
+// listeners (desktop app and local development). GOOGLE_ALLOWED_REDIRECTS can
+// add comma-separated prefixes.
+function googleRedirectAllowed(env, redirect) {
+  let u;
+  try { u = new URL(String(redirect || '')); } catch { return false; }
+  if (u.username || u.password) return false;
+  if (u.protocol === 'com.maridew.finance:' && u.hostname === 'auth') return true;
+  const host = u.hostname.toLowerCase();
+  if (u.protocol === 'http:' && (host === '127.0.0.1' || host === 'localhost' || host === '[::1]' || host === '::1')) return true;
+  if (u.protocol === 'https:' && host === 'aypwwan.github.io' && u.pathname.indexOf('/MaridewFinance/') === 0) return true;
+  if (u.protocol === 'https:' && host === 'appassets.androidplatform.net' && u.pathname.indexOf('/assets/wwwroot/') === 0) return true;
+  const extra = String(env.GOOGLE_ALLOWED_REDIRECTS || '').split(',').map(s => s.trim()).filter(Boolean);
+  for (const prefix of extra) {
+    if (String(redirect).indexOf(prefix) === 0) return true;
+  }
+  return false;
+}
+
+async function hmacHex(env, text) {
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(env.TOKEN_SECRET || ''), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(text));
+  return [...new Uint8Array(sig)].map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+function b64urlEncode(text) {
+  const bytes = new TextEncoder().encode(String(text));
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function b64urlDecode(text) {
+  const pad = String(text).replace(/-/g, '+').replace(/_/g, '/');
+  const bin = atob(pad + '='.repeat((4 - pad.length % 4) % 4));
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new TextDecoder().decode(bytes);
+}
+
+// Signed OAuth state: carries the app's return address + its own state value,
+// stamped and HMAC-signed so the callback cannot be pointed at another site.
+const GOOGLE_STATE_TTL_MS = 15 * 60 * 1000;
+
+async function googleSignState(env, obj) {
+  const payload = b64urlEncode(JSON.stringify(obj));
+  return payload + '.' + await hmacHex(env, 'google-state|' + payload);
+}
+
+async function googleReadState(env, token) {
+  const parts = String(token || '').split('.');
+  if (parts.length !== 2) return null;
+  const expect = await hmacHex(env, 'google-state|' + parts[0]);
+  if (expect.length !== parts[1].length) return null;
+  let diff = 0;
+  for (let i = 0; i < expect.length; i++) diff |= expect.charCodeAt(i) ^ parts[1].charCodeAt(i);
+  if (diff !== 0) return null;
+  let st;
+  try { st = JSON.parse(b64urlDecode(parts[0])); } catch { return null; }
+  if (!st || !st.redirect || typeof st.t !== 'number') return null;
+  if (Date.now() - st.t > GOOGLE_STATE_TTL_MS) return null;
+  if (!googleRedirectAllowed(env, st.redirect)) return null;
+  return st;
+}
+
+function decodeJwtPayload(jwt) {
+  const parts = String(jwt || '').split('.');
+  if (parts.length < 2) return null;
+  try { return JSON.parse(b64urlDecode(parts[1])); } catch { return null; }
+}
+
+// The ID token comes straight from Google's token endpoint over TLS, so its
+// claims are checked for issuer, audience, expiry and a verified email.
+function verifyGoogleClaims(claims, clientId) {
+  if (!claims || typeof claims !== 'object') return null;
+  if (claims.iss !== 'https://accounts.google.com' && claims.iss !== 'accounts.google.com') return null;
+  if (String(claims.aud || '') !== String(clientId || '')) return null;
+  if (!claims.exp || Number(claims.exp) * 1000 <= Date.now()) return null;
+  if (claims.email_verified !== true && claims.email_verified !== 'true') return null;
+  if (!claims.sub || !claims.email) return null;
+  return {
+    sub: String(claims.sub),
+    email: String(claims.email).trim().toLowerCase(),
+    name: String(claims.name || ''),
+  };
+}
+
+function randomHex(bytes) {
+  const b = crypto.getRandomValues(new Uint8Array(bytes));
+  return [...b].map(x => x.toString(16).padStart(2, '0')).join('');
+}
+
 // ------------------------------------------------------------ rate limiting
 // Failure counters only: successful auth clears them, so normal users never
 // hit the throttle. Worst case for an attacker: 10 guesses per username (and
@@ -443,31 +698,51 @@ async function authName(env, request) {
   const parts = token.split('.');
   // Two accepted layouts: v4 "name.tv.exp.sig" and the pre-v4 "name.exp.sig"
   // (old clients must keep working; their tokens are treated as tv=1 and are
-  // revoked the same way once the account's tv moves past 1).
-  if (parts.length !== 4 && parts.length !== 3) return null;
-  const legacy = parts.length === 3;
-  const name = parts[0];
-  const tvStr = legacy ? '1' : parts[1];
-  const expStr = legacy ? parts[1] : parts[2];
-  const sigHex = legacy ? parts[2] : parts[3];
-  const exp = parseInt(expStr, 10);
-  const tv = parseInt(tvStr, 10);
-  if (!name || !tv || !exp || exp < Math.floor(Date.now() / 1000)) return null;
-  const payload = legacy ? name + '.' + expStr : name + '.' + tvStr + '.' + expStr;
-  const sig = await crypto.subtle.sign('HMAC', await hmacKey(env), new TextEncoder().encode(payload));
-  const expect = [...new Uint8Array(sig)].map(b => b.toString(16).padStart(2, '0')).join('');
-  if (sigHex.length !== expect.length) return null;
-  let diff = 0;
-  for (let i = 0; i < expect.length; i++) diff |= sigHex.charCodeAt(i) ^ expect.charCodeAt(i);
-  if (diff !== 0) return null;
-  // Signature is valid; now enforce the current token version.
-  try {
-    const raw = await env.SYNC_KV.get('user:' + name);
-    if (!raw) return null;
-    const record = JSON.parse(raw);
-    if ((record.tv || 1) !== tv) return null;   // revoked by a password change
-  } catch { return null; }
-  return name;
+  // revoked the same way once the account's tv moves past 1). Usernames may
+  // contain dots (Google emails do), so both layouts are parsed from the
+  // right and the HMAC over each candidate payload decides.
+  if (parts.length < 3) return null;
+  const sigHex = parts[parts.length - 1];
+  if (sigHex.length !== 64) return null;
+  const candidates = [];
+  if (parts.length >= 4) {
+    candidates.push({
+      name: parts.slice(0, -3).join('.'),
+      tvStr: parts[parts.length - 3],
+      tv: parseInt(parts[parts.length - 3], 10),
+      expStr: parts[parts.length - 2],
+      legacy: false,
+    });
+  }
+  candidates.push({
+    name: parts.slice(0, -2).join('.'),
+    tvStr: '1',
+    tv: 1,
+    expStr: parts[parts.length - 2],
+    legacy: true,
+  });
+
+  const now = Math.floor(Date.now() / 1000);
+  for (const c of candidates) {
+    const exp = parseInt(c.expStr, 10);
+    if (!c.name || !c.tv || !exp || exp < now) continue;
+    const payload = c.legacy ? c.name + '.' + c.expStr : c.name + '.' + c.tvStr + '.' + c.expStr;
+    const sig = await crypto.subtle.sign('HMAC', await hmacKey(env), new TextEncoder().encode(payload));
+    const expect = [...new Uint8Array(sig)].map(b => b.toString(16).padStart(2, '0')).join('');
+    if (sigHex.length !== expect.length) continue;
+    let diff = 0;
+    for (let i = 0; i < expect.length; i++) diff |= sigHex.charCodeAt(i) ^ expect.charCodeAt(i);
+    if (diff !== 0) continue;
+    // Signature is valid; now enforce the current token version.
+    try {
+      const raw = await env.SYNC_KV.get('user:' + c.name);
+      if (!raw) continue;
+      const record = JSON.parse(raw);
+      if ((record.tv || 1) !== c.tv) continue;   // revoked by a password change
+      return c.name;
+    } catch { continue; }
+  }
+  return null;
 }
 
 // ------------------------------------------------- M-Pesa / Daraja helpers

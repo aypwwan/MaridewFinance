@@ -51,8 +51,17 @@ namespace MaridewFinance.App
                         username TEXT NOT NULL COLLATE NOCASE UNIQUE,
                         password_hash TEXT NOT NULL,
                         salt TEXT NOT NULL,
+                        google_sub TEXT,
                         created_at TEXT NOT NULL)";
                 cmd.ExecuteNonQuery();
+            }
+
+            // Databases created before Google sign-in lack the google_sub column.
+            if (TableExists(db, "users") && !ColumnExists(db, "users", "google_sub"))
+            {
+                using var alter = db.CreateCommand();
+                alter.CommandText = "ALTER TABLE users ADD COLUMN google_sub TEXT";
+                alter.ExecuteNonQuery();
             }
 
             foreach (var table in new[] { "transactions", "budgets", "loans", "savings_goals" })
@@ -155,6 +164,116 @@ namespace MaridewFinance.App
             }
         }
 
+        /// <summary>
+        /// Creates a local account with Google sign-in, or signs in to the one
+        /// already linked to that Google account. Google accounts have no
+        /// local password (salt/hash carry the sentinel "google"); the Google
+        /// account id is kept in google_sub so the same email maps to the same
+        /// account on every sign-in.
+        /// </summary>
+        public (bool Ok, int UserId, string Error, bool Created) CreateOrSignInGoogle(string email, string googleSub)
+        {
+            var name = (email ?? "").Trim().ToLowerInvariant();
+            var sub = (googleSub ?? "").Trim();
+            if (name.Length == 0 || !name.Contains('@'))
+            {
+                return (false, 0, "Google did not share an email address.", false);
+            }
+            if (sub.Length == 0)
+            {
+                return (false, 0, "Google did not share an account id.", false);
+            }
+
+            using var db = Open();
+
+            using (var bySub = db.CreateCommand())
+            {
+                bySub.CommandText = "SELECT id FROM users WHERE google_sub = $s";
+                bySub.Parameters.AddWithValue("$s", sub);
+                if (bySub.ExecuteScalar() is long existingId)
+                {
+                    return (true, (int)existingId, "", false);
+                }
+            }
+
+            int existingUserId = 0;
+            var existingSalt = "";
+            var existingSub = "";
+            using (var byName = db.CreateCommand())
+            {
+                byName.CommandText = "SELECT id, salt, google_sub FROM users WHERE username = $u";
+                byName.Parameters.AddWithValue("$u", name);
+                using var reader = byName.ExecuteReader();
+                if (reader.Read())
+                {
+                    existingUserId = reader.GetInt32(0);
+                    existingSalt = reader.IsDBNull(1) ? "" : reader.GetString(1);
+                    existingSub = reader.IsDBNull(2) ? "" : reader.GetString(2);
+                }
+            }
+
+            if (existingUserId != 0)
+            {
+                if (existingSalt != "google")
+                {
+                    return (false, 0, "An account with that email already exists. Sign in with your password.", false);
+                }
+                if (existingSub.Length > 0 && existingSub != sub)
+                {
+                    return (false, 0, "That email is linked to a different Google account.", false);
+                }
+                if (existingSub.Length == 0)
+                {
+                    using var fix = db.CreateCommand();
+                    fix.CommandText = "UPDATE users SET google_sub = $s WHERE id = $id";
+                    fix.Parameters.AddWithValue("$s", sub);
+                    fix.Parameters.AddWithValue("$id", existingUserId);
+                    fix.ExecuteNonQuery();
+                }
+                return (true, existingUserId, "", false);
+            }
+
+            try
+            {
+                using var cmd = db.CreateCommand();
+                cmd.CommandText = @"INSERT INTO users (username, password_hash, salt, google_sub, created_at)
+                                    VALUES ($u, 'google', 'google', $s, $c)";
+                cmd.Parameters.AddWithValue("$u", name);
+                cmd.Parameters.AddWithValue("$s", sub);
+                cmd.Parameters.AddWithValue("$c", DateTime.UtcNow.ToString("o"));
+                cmd.ExecuteNonQuery();
+
+                using var idCmd = db.CreateCommand();
+                idCmd.CommandText = "SELECT last_insert_rowid()";
+                var userId = Convert.ToInt32(idCmd.ExecuteScalar());
+                return (true, userId, "", true);
+            }
+            catch (Exception ex)
+            {
+                return (false, 0, ex.Message, false);
+            }
+        }
+
+        /// <summary>True when the account signs in with Google (no local password).</summary>
+        public bool IsGoogleAccount(int userId)
+        {
+            using var db = Open();
+            using var cmd = db.CreateCommand();
+            cmd.CommandText = "SELECT salt FROM users WHERE id = $id";
+            cmd.Parameters.AddWithValue("$id", userId);
+            return string.Equals(cmd.ExecuteScalar() as string, "google", StringComparison.Ordinal);
+        }
+
+        /// <summary>The Google account id linked to a local user (null when none).</summary>
+        public string? GetGoogleSub(int userId)
+        {
+            using var db = Open();
+            using var cmd = db.CreateCommand();
+            cmd.CommandText = "SELECT google_sub FROM users WHERE id = $id";
+            cmd.Parameters.AddWithValue("$id", userId);
+            return cmd.ExecuteScalar() as string;
+        }
+
         /// <summary>Signs in with username + password. Returns the user id on success.</summary>
         public (bool Ok, int UserId, string Error) SignIn(string username, string password)
         {
@@ -179,6 +298,10 @@ namespace MaridewFinance.App
             if (storedHash == null || storedSalt == null)
             {
                 return (false, 0, "No account found with that username.");
+            }
+            if (storedSalt == "google")
+            {
+                return (false, 0, "That account uses Google sign-in. Choose Continue with Google.");
             }
 
             var expected = Convert.FromBase64String(storedHash);
@@ -212,6 +335,10 @@ namespace MaridewFinance.App
             if (storedHash == null || storedSalt == null)
             {
                 return (false, "Account not found.");
+            }
+            if (storedSalt == "google")
+            {
+                return (false, "This account signs in with Google. Your password is managed by Google.");
             }
 
             var expected = Convert.FromBase64String(storedHash);
@@ -263,6 +390,10 @@ namespace MaridewFinance.App
             {
                 return (false, 0, "No account found with that username.");
             }
+            if (IsGoogleAccount(userId))
+            {
+                return (false, 0, "That account uses Google sign-in. Its password is managed by Google.");
+            }
 
             var salt = RandomNumberGenerator.GetBytes(16);
             var hash = HashPassword(newPassword, salt);
@@ -298,6 +429,10 @@ namespace MaridewFinance.App
             if (storedHash == null || storedSalt == null)
             {
                 return false;
+            }
+            if (storedSalt == "google")
+            {
+                return false;   // Google accounts have no local password
             }
 
             var expected = Convert.FromBase64String(storedHash);

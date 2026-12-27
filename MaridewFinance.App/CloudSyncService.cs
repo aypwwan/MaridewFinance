@@ -275,6 +275,77 @@ namespace MaridewFinance.App
         }
 
         /// <summary>
+        /// Links the signed-in desktop account to a cloud account created with
+        /// Google sign-in. The worker's Google flow (GoogleAuth/LoginWindow)
+        /// already created the cloud account and returned its bearer token;
+        /// the AES key is derived from the Google account id exactly like the
+        /// web edition, so both apps read the same encrypted blob.
+        /// </summary>
+        public async Task<string> LinkGoogleSessionAsync(string cloudUsername, string token, byte[] encKey)
+        {
+            var desktopUser = CurrentDesktopUsername();
+            if (string.IsNullOrEmpty(desktopUser)) return Fail("No desktop account is signed in.");
+            if (string.IsNullOrEmpty(cloudUsername)) return Fail("Google did not share an email address.");
+            if (string.IsNullOrEmpty(token)) return Fail("The cloud session is missing.");
+            if (encKey == null || encKey.Length != 32) return Fail("Invalid encryption key.");
+
+            try
+            {
+                var nameLower = cloudUsername.Trim().ToLowerInvariant();
+                JsonObject? cloudBlobWrapper = null;
+                string? serverUpdatedAt = null;
+
+                var getRes = await CloudApi(HttpMethod.Get, "/data", token);
+                if (getRes != null && IsOk(getRes))
+                {
+                    if (getRes["blob"] is JsonValue bv && bv.TryGetValue<string>(out var blobStr) && !string.IsNullOrEmpty(blobStr))
+                    {
+                        cloudBlobWrapper = DecodeBlob(blobStr, encKey);
+                    }
+                    if (getRes["updatedAt"] is JsonValue uv && uv.TryGetValue<string>(out var upStr))
+                    {
+                        serverUpdatedAt = upStr;
+                    }
+                }
+
+                lock (_gate)
+                {
+                    _state = new CloudState
+                    {
+                        Username = nameLower,
+                        LinkedDesktopUser = desktopUser,
+                        Token = token,
+                        EncKey = Convert.ToBase64String(encKey),
+                        LastError = "",
+                        TombstonesJson = "{}"
+                    };
+                }
+                SaveState();
+                StartPullLoop();
+
+                // First merge: whatever is already in the cloud (e.g. pushed
+                // from the browser earlier) unions with the desktop database.
+                if (cloudBlobWrapper != null)
+                {
+                    MergeCloudIntoDesktop(cloudBlobWrapper, cloudNewer: false);
+                }
+
+                lock (_gate)
+                {
+                    _state.LastServerUpdatedAt = serverUpdatedAt ?? "";
+                    SaveStateLocked();
+                }
+
+                await SyncNowAsync();
+                return JsonSerializer.Serialize(new { ok = true });
+            }
+            catch (Exception ex)
+            {
+                return Fail(Friendly(ex));
+            }
+        }
+
+        /// <summary>
         /// Removes the cloud link from this machine. The encrypted copy on the
         /// server is left in place; linking again re-merges it.
         /// </summary>
@@ -721,6 +792,7 @@ namespace MaridewFinance.App
         /// Re-keys the cloud account after a desktop password change: re-encrypts
         /// the cloud blob under the new key and updates the stored auth proof.
         /// Fire-and-forget; failures surface in the Settings status line.
+        /// Google accounts have no cloud password: they are left unchanged.
         /// </summary>
         public async Task OnPasswordChangedAsync(string currentPassword, string newPassword)
         {

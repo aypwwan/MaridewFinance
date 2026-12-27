@@ -39,7 +39,7 @@
             <TextBlock x:Name="LockedUserText" Text="" FontSize="13" FontWeight="SemiBold"
                        Foreground="#E2E8F0" HorizontalAlignment="Center" Margin="0,0,0,12"/>
 
-            <TextBlock Text="Password" Foreground="#CBD5E1" FontSize="12" Margin="0,0,0,4"/>
+            <TextBlock x:Name="PasswordLabel" Text="Password" Foreground="#CBD5E1" FontSize="12" Margin="0,0,0,4"/>
             <PasswordBox x:Name="PasswordBox" Height="32" Padding="6,4"/>
 
             <TextBlock x:Name="ErrorText" Foreground="#FB7185" FontSize="12"
@@ -47,7 +47,7 @@
         </StackPanel>
 
         <StackPanel Grid.Row="2" VerticalAlignment="Bottom" Margin="0,0,0,12">
-            <TextBlock Text="Unlocking keeps you signed in — your data is untouched."
+            <TextBlock x:Name="HintText" Text="Unlocking keeps you signed in — your data is untouched."
                        FontSize="11" Foreground="#64748B" TextWrapping="Wrap"
                        HorizontalAlignment="Center" TextAlignment="Center"/>
         </StackPanel>

@@ -2,8 +2,11 @@
 
 A wealth-management dashboard available on **Windows (desktop app)**, in the
 **browser (web edition)**, and on **Android (APK)** — all three share the same
-dashboard UI and the same zero-knowledge cloud sync. All monetary values
-display in **Kenyan Shillings (KSh / KES)**.
+dashboard UI and the same zero-knowledge cloud sync. Monetary values display in
+**Kenyan Shillings (KSh / KES)**, and an account can instead be opened in
+**US Dollars (USD)** — its balance and entries show `$`, and totals are listed
+per currency, and combined totals also show a **live USD→KES conversion**
+fetched from an online rate feed (the last saved rate is reused offline).
 
 ## Use it in your browser (no install)
 
@@ -67,6 +70,17 @@ No build tools needed:
   click, no browser required.
 - All currency labels, formatting, and chart axes were converted from `$` to
   `KSh` (e.g. `KSh 142,650.00`), and number formatting uses the `en-KE` locale.
+- Accounts can be **KES or USD**: a USD account keeps its own dollar balance
+  and its entries show `$`. Totals are listed per currency, and a combined
+  `≈ KSh` figure converts dollars at a **live exchange rate** fetched over the
+  internet (checked hourly and when the window regains focus). If the feed is
+  unreachable the last saved rate is reused and labelled as saved — the app
+  never invents a rate. Shilling KPI cards, budgets and charts include the
+  converted dollar amounts. **Transfers can cross currencies:** money moved
+  from a KES account into a USD account (or the other way round) converts at
+  the same live rate, the destination is credited with the converted figure,
+  and the saved rate is kept on the entry so a later rate change never
+  rewrites past transfers.
 
 ## Requirements
 
@@ -261,6 +275,13 @@ Notes:
   Backups → Account**, or just close the window, to return to the login
   screen. Data stays on this machine unless you enable cloud sync, which
   encrypts it before upload.
+- **Sign in with Google:** the Create Account screens (desktop, web edition
+  and Android) have a **Continue with Google** option. The sync worker brokers
+  the Google sign-in, creates the cloud account on first use (username = your
+  Google email) and the desktop app links to the same encrypted cloud copy
+  automatically. Google accounts have no local password — they unlock with
+  Google. Setup (one OAuth client): see
+  [sync-worker/README.md](sync-worker/README.md#google-sign-in-continue-with-google).
 - **Cross-device sync is near-instant.** The desktop app, the web edition and
   the Android service each park on the sync worker's change-notification
   endpoint (`/data/wait`), so a save on one device reaches the others in

@@ -88,6 +88,16 @@ namespace MaridewFinance.App
             // was enabled previously (starts the periodic pull loop).
             CloudSync!.OnSignedIn(CurrentUserName);
 
+            // A Google sign-in carries a session for the same cloud account the
+            // web edition uses (username = Google email). Link it automatically
+            // so the desktop and the browser share one encrypted copy.
+            if (login.GoogleSession is { Token.Length: > 0, GoogleSub.Length: > 0 } google
+                && !CloudSync.IsEnabledForCurrentUser)
+            {
+                var encKey = GoogleAuth.DeriveEncKey(google.GoogleSub, google.Email);
+                _ = CloudSync.LinkGoogleSessionAsync(google.Email, google.Token, encKey);
+            }
+
             var main = new MainWindow();
             Current!.MainWindow = main;
             main.Show();

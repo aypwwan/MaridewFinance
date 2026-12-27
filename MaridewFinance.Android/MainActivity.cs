@@ -1,3 +1,5 @@
+using System;
+using System.Collections.Generic;
 using Android.App;
 using Android.Content;
 using Android.Content.PM;
@@ -25,10 +27,19 @@ namespace MaridewFinance.AndroidApp
         MainLauncher = true,
         Name = "com.maridew.finance.MainActivity",
         ConfigurationChanges = ConfigChanges.Orientation | ConfigChanges.ScreenSize | ConfigChanges.KeyboardHidden,
+        LaunchMode = LaunchMode.SingleTask,
         WindowSoftInputMode = SoftInput.AdjustResize)]
+    // Return path for "Continue with Google": the sync worker redirects the
+    // browser back to com.maridew.finance://auth?google_code=...&state=...
+    [IntentFilter(new[] { Intent.ActionView },
+        Categories = new[] { Intent.CategoryDefault, Intent.CategoryBrowsable },
+        DataScheme = "com.maridew.finance", DataHost = "auth")]
     [Register("com.maridew.finance.MainActivity")]
     public class MainActivity : AppCompatActivity
     {
+        private const string AppStartUrl = "https://appassets.androidplatform.net/assets/wwwroot/index.html";
+        private WebView? _webView;
+
         protected override void OnCreate(Bundle? savedInstanceState)
         {
             base.OnCreate(savedInstanceState);
@@ -71,9 +82,48 @@ namespace MaridewFinance.AndroidApp
 
             // Assets are embedded under Assets/wwwroot (see the csproj Link), so
             // the /assets/ handler maps /assets/wwwroot/* onto them.
-            webView.LoadUrl("https://appassets.androidplatform.net/assets/wwwroot/index.html");
+            _webView = webView;
+            webView.LoadUrl(BuildStartUrl(Intent));
 
             SetContentView(webView);
+        }
+
+        protected override void OnNewIntent(Intent? intent)
+        {
+            base.OnNewIntent(intent);
+            if (intent == null) return;
+            var url = BuildStartUrl(intent);
+            if (url != AppStartUrl && _webView != null)
+            {
+                // Google sign-in returned to the app's deep link: reload the
+                // dashboard with the one-time code so web-bridge can sign in.
+                _webView.LoadUrl(url);
+            }
+        }
+
+        /// <summary>
+        /// Turns a Google sign-in return (com.maridew.finance://auth?google_code=…)
+        /// into the dashboard URL that carries the same query parameters.
+        /// </summary>
+        private static string BuildStartUrl(Intent? intent)
+        {
+            var data = intent?.Data;
+            if (data == null
+                || !string.Equals(data.Scheme, "com.maridew.finance", StringComparison.OrdinalIgnoreCase)
+                || !string.Equals(data.Host, "auth", StringComparison.OrdinalIgnoreCase))
+            {
+                return AppStartUrl;
+            }
+            var query = new List<string>();
+            foreach (var key in new[] { "google_code", "google_error", "state" })
+            {
+                var value = data.GetQueryParameter(key);
+                if (!string.IsNullOrEmpty(value))
+                {
+                    query.Add(key + "=" + Uri.EscapeDataString(value));
+                }
+            }
+            return query.Count == 0 ? AppStartUrl : AppStartUrl + "?" + string.Join("&", query);
         }
 
         /// <summary>

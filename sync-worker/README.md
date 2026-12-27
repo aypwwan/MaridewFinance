@@ -28,6 +28,10 @@ data, and even the stored hash cannot be replayed (the server re-hashes it).
 | `GET /data/meta` | Bearer | cheap change check: `{ ok, updatedAt, bytes }`, no blob |
 | `GET /data/wait?since=<iso>&timeout=<s>` | Bearer | long-poll: answers `{ ok, changed, updatedAt }` as soon as another device pushes, or when the timeout lapses (1-25 s, default 20) |
 | `POST /password` `{newAuthHash}` | Bearer | change auth hash (bumps token version, revoking all existing tokens) |
+| `GET /auth/google/config` | — | `{ ok, enabled }` — is Google sign-in configured? |
+| `GET /auth/google/start?redirect=&state=` | — | start Google sign-in (302 to Google) |
+| `GET /auth/google/callback` | Google | Google returns here; verifies the account, creates it if new, 302 back to the app with a one-time `google_code` |
+| `POST /auth/google/exchange` `{code}` | — | exchange the one-time code for `{ ok, token, username, email, googleSub, created }` |
 | `GET /mpesa/config` | Bearer | M-Pesa feature status: `{ ok, configured, env, shortcode }` |
 | `POST /mpesa/stkpush` `{phone, amount, description?, reference?}` | Bearer | initiate an M-Pesa STK Push; returns `{ checkoutRequestId, customerMessage }` |
 | `GET /mpesa/status?id=<CheckoutRequestID>` | Bearer | poll a payment: `{ ok, status: pending\|success\|failed, receipt?, resultDesc, ... }` |
@@ -61,6 +65,51 @@ on first read, so nothing needs migrating. Note KV is eventually consistent
 across Cloudflare locations: a waiter normally learns of a push within a couple
 of seconds, and at worst within the usual KV propagation window. Clients that
 meet a server without the endpoints (HTTP 404) fall back to plain polling.
+
+## Google sign-in ("Continue with Google")
+
+The worker can broker Google OAuth so the web edition, the Android app and
+the desktop app all offer **Continue with Google** when creating an account.
+The provider flow lives here; the apps never embed a Google script or webview.
+
+One OAuth client of type **Web application** is shared by every edition.
+Get it from the [Google Cloud console](https://console.cloud.google.com/apis/credentials)
+(enable the *Google Identity* / OAuth consent screen with the `email` and
+`profile` scopes):
+
+1. Authorized redirect URI: `https://maridew-sync.maridew.workers.dev/auth/google/callback`
+2. Store the client id/secret on the worker (never commit them):
+
+```bash
+npx wrangler secret put GOOGLE_CLIENT_ID
+npx wrangler secret put GOOGLE_CLIENT_SECRET
+```
+
+Optional: `GOOGLE_ALLOWED_REDIRECTS` adds comma-separated return-URL prefixes
+(the built-in allow-list already covers the GitHub Pages edition, the Android
+app origin/deep link and loopback addresses).
+
+How it works:
+
+- The app opens `/auth/google/start?redirect=...&state=...`. Only allow-listed
+  return addresses are accepted; the state is signed and expires in 15 min.
+- Google returns to `/auth/google/callback`. The worker exchanges the code
+  for the ID token, checks issuer, audience, expiry and a verified email, then
+  creates the account on first use (username = lower-cased Google email) or
+  signs in to the existing one. A password account with the same email is
+  never taken over.
+- The app receives a one-time `google_code` in the redirect and exchanges it
+  at `/auth/google/exchange` for the normal bearer token. Accounts created
+  with Google have no password; `/password` refuses them.
+- Data keys: the apps derive the AES-256 sync key from the Google account id
+  (PBKDF2-SHA256, 150k rounds, salt `enc|<username>`) instead of a password,
+  so the same Google account decrypts its data on every device. Password
+  accounts keep their password-derived zero-knowledge key. Because the
+  Google account id is known to this server, Google accounts do not carry the
+  same "server can never guess the key" property as password accounts.
+
+If the secrets are unset, `/auth/google/config` reports `enabled: false` and
+the apps hide the Google button.
 
 ## M-Pesa (Daraja API)
 

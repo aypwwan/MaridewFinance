@@ -2,6 +2,11 @@ name = "maridew-sync"
 main = "worker.js"
 compatibility_date = "2024-09-01"
 
+# Optional Google sign-in ("Continue with Google"). Set both as secrets:
+#   npx wrangler secret put GOOGLE_CLIENT_ID
+#   npx wrangler secret put GOOGLE_CLIENT_SECRET
+# without them the Google button stays hidden. See README.md.
+
 [[kv_namespaces]]
 binding = "SYNC_KV"
 id = "391607314bbc492a87da8eee52dec830"

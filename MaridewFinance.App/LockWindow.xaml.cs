@@ -13,18 +13,42 @@ namespace MaridewFinance.App
     {
         private readonly AuthService _auth;
         private readonly int _userId;
+        private readonly bool _googleAccount;
+        private readonly string _googleSub;
+        private bool _googleBusy;
 
         public LockWindow(AuthService auth, int userId, string username)
         {
             InitializeComponent();
             _auth = auth;
             _userId = userId;
+            _googleAccount = _auth.IsGoogleAccount(userId);
+            _googleSub = _auth.GetGoogleSub(userId) ?? "";
             LockedUserText.Text = $"Signed in as {username}";
-            Loaded += (_, _) => PasswordBox.Focus();
+            if (_googleAccount)
+            {
+                // Google accounts have no local password: unlock by confirming
+                // the same Google account again.
+                PasswordLabel.Visibility = Visibility.Collapsed;
+                PasswordBox.Visibility = Visibility.Collapsed;
+                UnlockButton.Content = "Unlock with Google";
+                HintText.Text = "Google will ask you to confirm your account. Your data is untouched.";
+            }
+            Loaded += (_, _) =>
+            {
+                if (_googleAccount) UnlockButton.Focus();
+                else PasswordBox.Focus();
+            };
         }
 
-        private void OnUnlock(object sender, RoutedEventArgs e)
+        private async void OnUnlock(object sender, RoutedEventArgs e)
         {
+            if (_googleAccount)
+            {
+                await UnlockWithGoogleAsync();
+                return;
+            }
+
             var password = PasswordBox.Password;
             if (string.IsNullOrEmpty(password))
             {
@@ -42,6 +66,40 @@ namespace MaridewFinance.App
             ShowError("Incorrect password. Try again.");
             PasswordBox.Clear();
             PasswordBox.Focus();
+        }
+
+        private async System.Threading.Tasks.Task UnlockWithGoogleAsync()
+        {
+            if (_googleBusy) return;
+            _googleBusy = true;
+            UnlockButton.IsEnabled = false;
+            UnlockButton.Content = "Opening Google…";
+            ShowError(null);
+            try
+            {
+                var result = await GoogleAuth.SignInAsync();
+                if (!result.Ok || result.Identity == null)
+                {
+                    ShowError(result.Error);
+                    return;
+                }
+                if (!string.Equals(result.Identity.GoogleSub, _googleSub, StringComparison.Ordinal))
+                {
+                    ShowError("That Google account does not match this account.");
+                    return;
+                }
+                ShowError(null);
+                UnlockButton.Content = "Unlock with Google";
+                UnlockButton.IsEnabled = true;
+                _googleBusy = false;
+                DialogResult = true;
+            }
+            finally
+            {
+                _googleBusy = false;
+                UnlockButton.IsEnabled = true;
+                UnlockButton.Content = "Unlock with Google";
+            }
         }
 
         private void OnSignOut(object sender, RoutedEventArgs e)

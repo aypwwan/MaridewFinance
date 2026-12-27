@@ -43,6 +43,7 @@
 
     var _dbPromise = null;
     var _currentUserId = 0;
+    var _pendingAuthError = null;   // Google sign-in error to show on the auth gate
 
     // ------------------------------------------------------------------ idb
     function openDb() {
@@ -605,6 +606,116 @@
         return b;
     }
 
+    // ------------------------------------------------------ Google sign-in
+    // The sync worker brokers Google OAuth. The browser/Android app only
+    // starts the flow and receives a one-time code on return; no Google
+    // script, popup or embedded webview is needed (the Android app returns
+    // through its own deep link, the desktop app through a loopback URL).
+    var GOOGLE_STATE_KEY = 'maridew.googleState';
+
+    function googleErrorText(code) {
+        switch (code) {
+            case 'not_configured': return 'Google sign-in is not set up on the server yet.';
+            case 'cancelled': return 'Google sign-in was cancelled.';
+            case 'password_account': return 'An account with that email already exists. Sign in with your password.';
+            case 'email_in_use': return 'That email is linked to a different Google account.';
+            case 'verify_failed': return 'Google did not confirm your email address.';
+            default: return 'Google sign-in failed. Try again.';
+        }
+    }
+
+    function googleRedirectTarget() {
+        if (location.hostname === 'appassets.androidplatform.net') return 'com.maridew.finance://auth';
+        return location.origin + location.pathname;
+    }
+
+    function startGoogleAuth() {
+        if (!SYNC_SERVER) return Promise.resolve({ ok: false, error: 'Google sign-in needs the sync server.' });
+        var state = newSalt() + newSalt();
+        try { localStorage.setItem(GOOGLE_STATE_KEY, state); } catch (e) { /* private mode */ }
+        var url = SYNC_SERVER + '/auth/google/start?redirect=' + encodeURIComponent(googleRedirectTarget()) +
+            '&state=' + encodeURIComponent(state);
+        window.location.href = url;
+        return Promise.resolve({ ok: true, redirecting: true });
+    }
+
+    // Same derivation as deriveCloudKeys, keyed by the stable Google account
+    // id instead of a password: PBKDF2-SHA256(password=sub, salt="enc|name").
+    function deriveGoogleEncKey(googleSub, username) {
+        var enc = new TextEncoder();
+        var name = String(username || '').trim().toLowerCase();
+        return crypto.subtle.importKey('raw', enc.encode(String(googleSub)), 'PBKDF2', false, ['deriveKey'])
+            .then(function (baseKey) {
+                return crypto.subtle.deriveKey(
+                    { name: 'PBKDF2', hash: 'SHA-256', salt: enc.encode('enc|' + name), iterations: 150000 },
+                    baseKey, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+            });
+    }
+
+    function finishGoogleSignIn(res) {
+        var username = res.username;
+        var sub = res.googleSub;
+        return findUserByName(username).then(function (existing) {
+            if (existing) {
+                if (existing.salt === 'google' || existing.salt === 'cloud') {
+                    if (existing.googleSub && existing.googleSub !== sub) {
+                        return { ok: false, error: 'That email belongs to a different account.' };
+                    }
+                    return dbPut(STORE_USERS, Object.assign(existing, { salt: 'google', googleSub: sub }))
+                        .then(function () { return existing; });
+                }
+                return { ok: false, error: 'An account named "' + username + '" already exists in this browser. Sign in with your password.' };
+            }
+            return openDb().then(function (d) {
+                return new Promise(function (resolve, reject) {
+                    var t = d.transaction(STORE_USERS, 'readwrite');
+                    var r = t.objectStore(STORE_USERS).add({
+                        username: username,
+                        usernameLower: username.toLowerCase(),
+                        salt: 'google',
+                        hash: 'google',
+                        googleSub: sub,
+                        createdAt: new Date().toISOString()
+                    });
+                    r.onsuccess = function () { resolve({ id: r.result, username: username }); };
+                    r.onerror = function () { reject(r.error); };
+                });
+            });
+        }).then(function (u) {
+            if (u && u.ok === false) return u;
+            return deriveGoogleEncKey(sub, username).then(function (encKey) {
+                return saveCloudToken(u.id, res.token)
+                    .then(function () { return dbPut(STORE_KV, { k: 'cloudenc:' + u.id, key: encKey }); })
+                    .then(function () { return pullCloudData(u.id, encKey); })
+                    .then(function () { return saveSession(u.id); })
+                    .then(function () { return { ok: true, userId: u.id }; });
+            });
+        });
+    }
+
+    // Runs on page load when the Google flow redirected back with a code.
+    // Resolves null when the page was not a Google return.
+    function handleGoogleReturn() {
+        var q;
+        try { q = new URLSearchParams(location.search); } catch (e) { return Promise.resolve(null); }
+        var code = q.get('google_code');
+        var gerr = q.get('google_error');
+        if (!code && !gerr) return Promise.resolve(null);
+        try { history.replaceState(null, '', location.pathname + location.hash); } catch (e) { /* ignore */ }
+        var expected = null;
+        try { expected = localStorage.getItem(GOOGLE_STATE_KEY); localStorage.removeItem(GOOGLE_STATE_KEY); } catch (e) { /* ignore */ }
+        var returned = q.get('state') || '';
+        if (!expected || expected !== returned) {
+            return Promise.resolve({ ok: false, error: 'Google sign-in could not be verified. Try again.' });
+        }
+        if (gerr) return Promise.resolve({ ok: false, error: googleErrorText(gerr) });
+        return cloudApi('/auth/google/exchange', { method: 'POST', body: JSON.stringify({ code: code }) })
+            .then(function (res) {
+                if (!res || !res.ok) return { ok: false, error: (res && res.error) || 'Google sign-in failed.' };
+                return finishGoogleSignIn(res);
+            })['catch'](function () { return { ok: false, error: 'Could not reach the sync server.' }; });
+    }
+
     function showAuthGate() {
         var ui = baseOverlay('Maridew Finance', SYNC_SERVER
             ? 'Browser edition - encrypted sync across your devices.'
@@ -626,8 +737,42 @@
         card.appendChild(userF.box); card.appendChild(passF.box); card.appendChild(confF.box);
 
         var err = errLine(card);
+        if (_pendingAuthError) { err.textContent = _pendingAuthError; _pendingAuthError = null; }
         var go = busyBtn('Sign In');
         card.appendChild(go);
+
+        // "Continue with Google": shown only when the sync server has it set
+        // up. Works in both tabs - the first use creates the account, later
+        // uses sign in to the same one.
+        var googleWrap = el('div', 'mt-4');
+        var googleDivider = el('div', 'flex items-center gap-2 mb-3');
+        googleDivider.appendChild(el('div', 'flex-1 h-px bg-slate-800'));
+        googleDivider.appendChild(el('span', 'text-[10px] uppercase tracking-wider text-slate-500', 'or'));
+        googleDivider.appendChild(el('div', 'flex-1 h-px bg-slate-800'));
+        googleWrap.appendChild(googleDivider);
+        var googleBtn = el('button', 'w-full py-2.5 rounded-xl bg-white hover:bg-slate-100 text-slate-800 font-semibold text-sm transition flex items-center justify-center gap-2');
+        googleBtn.type = 'button';
+        googleBtn.innerHTML = '<svg width="16" height="16" viewBox="0 0 48 48" aria-hidden="true">' +
+            '<path fill="#EA4335" d="M24 9.5c3.5 0 6.6 1.2 9 3.6l6.7-6.7C35.6 2.6 30.2 0 24 0 14.6 0 6.5 5.4 2.6 13.2l7.8 6.1C12.3 13.2 17.6 9.5 24 9.5z"/>' +
+            '<path fill="#4285F4" d="M46.1 24.5c0-1.6-.1-2.8-.4-4.1H24v8.3h12.6c-.3 2.1-1.6 5.2-4.7 7.3l7.6 5.9c4.5-4.2 6.6-10.3 6.6-17.4z"/>' +
+            '<path fill="#FBBC05" d="M10.4 28.7c-.5-1.5-.8-3-.8-4.7s.3-3.2.8-4.7l-7.8-6.1C.9 16.3 0 20 0 24s.9 7.7 2.6 10.8l7.8-6.1z"/>' +
+            '<path fill="#34A853" d="M24 48c6.2 0 11.5-2 15.3-5.6l-7.6-5.9c-2.1 1.4-4.8 2.3-7.7 2.3-6.4 0-11.7-3.7-13.6-9.8l-7.8 6.1C6.5 42.6 14.6 48 24 48z"/></svg>' +
+            '<span>Continue with Google</span>';
+        googleWrap.appendChild(googleBtn);
+        googleWrap.style.display = 'none';
+        card.appendChild(googleWrap);
+        if (SYNC_SERVER) {
+            fetch(SYNC_SERVER + '/auth/google/config')
+                .then(function (r) { return r.json(); })
+                .then(function (cfg) { if (cfg && cfg.enabled) googleWrap.style.display = ''; })
+                ['catch'](function () { /* offline or old server: keep Google hidden */ });
+        }
+        googleBtn.onclick = function () {
+            err.textContent = '';
+            googleBtn.disabled = true;
+            go.disabled = true;
+            startGoogleAuth();
+        };
 
         // Forgot password: resets LOCAL passwords in-place (data is not
         // encrypted with them). Cloud accounts get an honest explainer - the
@@ -675,6 +820,10 @@
                     cloudResetGuidance(u.username);
                     return;
                 }
+                if (u.salt === 'google') {
+                    err.textContent = 'That account signs in with Google. Close this card and choose Continue with Google.';
+                    return;
+                }
                 openResetCard(user);
             })['catch'](function (e) {
                 err.textContent = (e && e.message) || 'Something went wrong.';
@@ -690,6 +839,7 @@
             ui.subtitle.textContent = 'Enter a new password for "' + username + '". Your data stays exactly as it is.';
             tabs.style.display = 'none';
             forgot.style.display = 'none';
+            googleWrap.style.display = 'none';
             confF.box.style.display = '';
             go.textContent = 'Reset Password';
             err.textContent = '';
@@ -764,6 +914,7 @@
         return findUserByName(username).then(function (u) {
             if (!u) return { ok: false, error: 'No account named "' + username + '" in THIS browser.' };
             if (u.salt === 'cloud') return { ok: false, error: 'That is a cloud-synced account - its password cannot be reset locally.' };
+            if (u.salt === 'google') return { ok: false, error: 'That account signs in with Google. Its password is managed by Google.' };
             var salt = newSalt();
             return hashPassword(newPassword, salt).then(function (hash) {
                 u.salt = salt;
@@ -836,6 +987,7 @@
     function localSignIn(username, pass) {
         return findUserByName(username).then(function (u) {
             if (!u) return { ok: false, error: 'No account named "' + username + '" in THIS browser. Accounts live per-browser: new here? Tap "Create Account" to register, or use Settings > Export in the browser where your data lives.' };
+            if (u.salt === 'google') return { ok: false, error: 'That account signs in with Google. Choose Continue with Google.' };
             return hashPassword(pass, u.salt).then(function (hash) {
                 if (hash !== u.hash) return { ok: false, error: 'Incorrect password.' };
                 return { ok: true, userId: u.id };
@@ -848,48 +1000,71 @@
         var ui = baseOverlay('Locked', 'Enter your password to unlock.');
         ui.wrap.id = 'mw-lock';
         var card = ui.card;
-        var passF = field('Password', 'password', 'mw-lock-pass');
-        passF.box.classList.add('mt-4');
-        card.appendChild(passF.box);
-        var err = errLine(card);
-        var go = busyBtn('Unlock');
-        card.appendChild(go);
-
-        function attempt() {
-            var u = null;
-            openDb().then(function (d) {
-                return new Promise(function (res, rej) {
-                    var t = d.transaction(STORE_USERS, 'readonly');
-                    var r = t.objectStore(STORE_USERS).get(_currentUserId);
-                    r.onsuccess = function () { res(r.result); };
-                    r.onerror = function () { rej(r.error); };
-                });
-            }).then(function (user) {
-                u = user;
-                if (user.salt === 'cloud') {
-                    // Cloud account: verify against the sync server.
-                    return cloudSignIn(user.username, passF.input.value).then(function (res) {
-                        return res.ok;
-                    })['catch'](function () { return false; });
-                }
-                return hashPassword(passF.input.value, user.salt).then(function (hash) {
-                    return hash === u.hash;
-                });
-            }).then(function (ok) {
-                if (ok) {
-                    ui.wrap.remove();
-                } else {
-                    err.textContent = 'Incorrect password.';
-                    passF.input.value = '';
-                    passF.input.focus();
-                }
-            })['catch'](function (e) { err.textContent = (e && e.message) || 'Unlock failed.'; });
-        }
-        go.onclick = attempt;
-        card.addEventListener('keydown', function (ev) { if (ev.key === 'Enter') attempt(); });
-
         document.body.appendChild(ui.wrap);
-        setTimeout(function () { passF.input.focus(); }, 50);
+
+        function showGoogleUnlock() {
+            ui.subtitle.textContent = 'This account signs in with Google.';
+            card.appendChild(el('div', 'text-sm text-slate-300 mt-4 mb-4 leading-relaxed',
+                'Confirm your Google account to unlock the app.'));
+            var gbtn = busyBtn('Unlock with Google');
+            gbtn.onclick = function () { gbtn.disabled = true; startGoogleAuth(); };
+            card.appendChild(gbtn);
+        }
+
+        function showPasswordUnlock() {
+            var passF = field('Password', 'password', 'mw-lock-pass');
+            passF.box.classList.add('mt-4');
+            card.appendChild(passF.box);
+            var err = errLine(card);
+            var go = busyBtn('Unlock');
+            card.appendChild(go);
+
+            function attempt() {
+                var u = null;
+                openDb().then(function (d) {
+                    return new Promise(function (res, rej) {
+                        var t = d.transaction(STORE_USERS, 'readonly');
+                        var r = t.objectStore(STORE_USERS).get(_currentUserId);
+                        r.onsuccess = function () { res(r.result); };
+                        r.onerror = function () { rej(r.error); };
+                    });
+                }).then(function (user) {
+                    u = user;
+                    if (user.salt === 'cloud') {
+                        // Cloud account: verify against the sync server.
+                        return cloudSignIn(user.username, passF.input.value).then(function (res) {
+                            return res.ok;
+                        })['catch'](function () { return false; });
+                    }
+                    return hashPassword(passF.input.value, user.salt).then(function (hash) {
+                        return hash === u.hash;
+                    });
+                }).then(function (ok) {
+                    if (ok) {
+                        ui.wrap.remove();
+                    } else {
+                        err.textContent = 'Incorrect password.';
+                        passF.input.value = '';
+                        passF.input.focus();
+                    }
+                })['catch'](function (e) { err.textContent = (e && e.message) || 'Unlock failed.'; });
+            }
+            go.onclick = attempt;
+            card.addEventListener('keydown', function (ev) { if (ev.key === 'Enter') attempt(); });
+            setTimeout(function () { passF.input.focus(); }, 50);
+        }
+
+        openDb().then(function (d) {
+            return new Promise(function (res, rej) {
+                var t = d.transaction(STORE_USERS, 'readonly');
+                var r = t.objectStore(STORE_USERS).get(_currentUserId);
+                r.onsuccess = function () { res(r.result); };
+                r.onerror = function () { rej(r.error); };
+            });
+        }).then(function (user) {
+            if (user && user.salt === 'google') showGoogleUnlock();
+            else showPasswordUnlock();
+        })['catch'](function () { showPasswordUnlock(); });
     }
 
     // -------------------------------------------------------- dbBridge shim
@@ -1001,6 +1176,7 @@
                 });
             }).then(function (u) {
                 if (!u) return fail('Account not found.');
+                if (u.salt === 'google') return fail('This account signs in with Google. Your password is managed by Google.');
                 if (u.salt === 'cloud') return changeCloudPassword(uid, u, currentPassword, newPassword);
                 return hashPassword(currentPassword || '', u.salt).then(function (hash) {
                     if (hash !== u.hash) return fail('Current password is incorrect.');
@@ -1281,9 +1457,13 @@
     var _lastBlobStr = null;
 
     function boot() {
-        loadSession().then(function (uid) {
-            if (uid) { startCloudPoller(uid); return; }   // signed in: page loads normally
-            showAuthGate();                  // not signed in: show the gate
+        handleGoogleReturn().then(function (g) {
+            if (g && g.ok) { window.location.replace(location.pathname + location.hash); return; }
+            if (g && g.error) _pendingAuthError = g.error;
+            return loadSession().then(function (uid) {
+                if (uid) { startCloudPoller(uid); return; }   // signed in: page loads normally
+                showAuthGate();                  // not signed in: show the gate
+            });
         })['catch'](function () { showAuthGate(); });
     }
     if (document.readyState === 'loading') {

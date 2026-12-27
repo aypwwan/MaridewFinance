@@ -7,6 +7,7 @@ namespace MaridewFinance.App
     public partial class LoginWindow : Window
     {
         private readonly AuthService _auth;
+        private bool _googleBusy;
 
         // signin / create / reset — "reset" is the Forgot Password flow for
         // LOCAL accounts. Cloud sync passwords cannot be reset anywhere: they
@@ -23,6 +24,9 @@ namespace MaridewFinance.App
         private static readonly SolidColorBrush EmeraldBrush = new(Color.FromRgb(0x34, 0xD3, 0x99));
 
         public int SignedInUserId { get; private set; }
+
+        /// <summary>Set after a successful Google sign-in (cloud session token included).</summary>
+        public GoogleIdentity? GoogleSession { get; private set; }
 
         public LoginWindow(AuthService auth)
         {
@@ -56,6 +60,7 @@ namespace MaridewFinance.App
             ModeHeading.Visibility = ModeSubtext.Visibility = resetting ? Visibility.Visible : Visibility.Collapsed;
 
             ConfirmLabel.Visibility = ConfirmBox.Visibility = creating ? Visibility.Visible : Visibility.Collapsed;
+            GooglePanel.Visibility = resetting ? Visibility.Collapsed : Visibility.Visible;
 
             PrimaryButton.Content = _mode switch
             {
@@ -151,6 +156,50 @@ namespace MaridewFinance.App
 
             SignedInUserId = result.UserId;
             DialogResult = true;
+        }
+
+        private async void OnGoogle(object sender, RoutedEventArgs e)
+        {
+            if (_googleBusy) return;
+            _googleBusy = true;
+            GoogleButton.IsEnabled = false;
+            GoogleButton.Content = "Opening Google…";
+            ShowError(null);
+            try
+            {
+                var result = await GoogleAuth.SignInAsync();
+                if (!result.Ok || result.Identity == null)
+                {
+                    ShowError(result.Error);
+                    return;
+                }
+
+                var account = _auth.CreateOrSignInGoogle(result.Identity.Email, result.Identity.GoogleSub);
+                if (!account.Ok)
+                {
+                    ShowError(account.Error);
+                    return;
+                }
+
+                // First account on a pre-accounts database adopts existing rows.
+                if (account.Created && _auth.UserCount() == 1)
+                {
+                    _auth.AssignOrphanData(account.UserId);
+                }
+
+                GoogleSession = result.Identity;
+                SignedInUserId = account.UserId;
+                GoogleButton.Content = "Continue with Google";
+                GoogleButton.IsEnabled = true;
+                _googleBusy = false;
+                DialogResult = true;
+            }
+            finally
+            {
+                _googleBusy = false;
+                GoogleButton.IsEnabled = true;
+                GoogleButton.Content = "Continue with Google";
+            }
         }
 
         private void ShowError(string? message)
