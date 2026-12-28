@@ -1434,6 +1434,46 @@
         return;
     }
 
+    // --------------------------------------------------- start-up gate
+    // The dashboard's window.onload handler loads saved data and settings
+    // through the bridge. On a signed-out page load those calls used to run
+    // before anyone was signed in, so the bridge rejected them with "No user
+    // is signed in." three times. Hold the page's onload handler until a
+    // session exists: a signed-in load runs it as usual, and a signed-out
+    // load shows the sign-in gate only (sign-in reloads the page).
+    var _pageOnload = null;
+    var _onloadDone = false;
+    var _pageLoaded = false;
+    var _sessionSignedIn = false;
+
+    function runPageOnloadIfReady() {
+        if (_onloadDone || !_sessionSignedIn || !_pageLoaded) return;
+        if (typeof _pageOnload !== 'function') return;
+        _onloadDone = true;
+        var fn = _pageOnload;
+        try { fn.call(window, new Event('load')); }
+        catch (e) { setTimeout(function () { throw e; }, 0); }
+    }
+
+    try {
+        Object.defineProperty(window, 'onload', {
+            configurable: true,
+            enumerable: true,
+            get: function () { return _pageOnload; },
+            set: function (fn) {
+                _pageOnload = fn;
+                runPageOnloadIfReady();
+            }
+        });
+        window.addEventListener('load', function () {
+            _pageLoaded = true;
+            runPageOnloadIfReady();
+        });
+    } catch (e) {
+        // Locked-down host: keep the browser's native onload behaviour.
+        _onloadDone = true;
+    }
+
     window.maridewDbBridge = dbBridge;
     window.maridewUpdateBridge = updateBridge;
     // Bridge the WebView2 namespace lookup so the page's existing
@@ -1461,8 +1501,13 @@
             if (g && g.ok) { window.location.replace(location.pathname + location.hash); return; }
             if (g && g.error) _pendingAuthError = g.error;
             return loadSession().then(function (uid) {
-                if (uid) { startCloudPoller(uid); return; }   // signed in: page loads normally
-                showAuthGate();                  // not signed in: show the gate
+                if (uid) {                    // signed in: page loads normally
+                    _sessionSignedIn = true;
+                    runPageOnloadIfReady();
+                    startCloudPoller(uid);
+                    return;
+                }
+                showAuthGate();                  // not signed in: show the gate only
             });
         })['catch'](function () { showAuthGate(); });
     }
