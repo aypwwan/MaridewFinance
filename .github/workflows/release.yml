@@ -142,7 +142,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Check out
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       # Pinned so the suites always run on the Node version they are known to
       # pass on, instead of whatever the runner image ships that week.
@@ -164,7 +164,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Check out
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup .NET 8 SDK
         uses: actions/setup-dotnet@v4
@@ -184,7 +184,7 @@ jobs:
 
     steps:
       - name: Check out
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Derive version from tag (or dispatch input)
         id: ver
@@ -317,7 +317,7 @@ jobs:
 
     steps:
       - name: Check out
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Derive version from tag (or dispatch input)
         id: ver
@@ -401,7 +401,7 @@ jobs:
 
     steps:
       - name: Check out
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Derive version from tag (or dispatch input)
         id: ver
