@@ -2,6 +2,8 @@
 publish-installer/
 publish-installer.old-*/
 installer/dist/
+# Local Android publish output (the release workflow builds its own)
+android-dist/
 # Run artifacts from the local install-refresh helper (tools/update-installed.ps1)
 installer/*.log
 tools/*.log

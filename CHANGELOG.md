@@ -10,10 +10,13 @@ auto-update feed, so:
 
 Earlier releases (1.0.0 – 1.0.11) are documented in their GitHub Releases.
 
-## [1.0.12] - 2026-11-21
+## [1.0.12] - 2026-12-28
 
 ### Added
 
+- Continue with Google: create an account or sign in with a Google account in
+  the desktop app, the web edition and the Android app. Existing password
+  accounts keep working and are never taken over by a Google account.
 - M-Pesa tab: send an STK Push payment request from the dashboard and the
   confirmed payment is recorded as a ledger entry with its M-Pesa receipt
   number. Daraja credentials stay on the sync worker and never reach a device.
@@ -30,3 +33,5 @@ Earlier releases (1.0.0 – 1.0.11) are documented in their GitHub Releases.
 
 - Automatic updates now state the version that installed itself when the app
   closed, instead of leaving the restart unexplained.
+- The browser edition no longer logs No user is signed in errors while it shows
+  the sign-in screen.
